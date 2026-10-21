@@ -30,6 +30,9 @@ def run_journey(coroutine, *, connect=None):
 
 
 async def choose(pilot, screen, index):
+    if screen.query("#advanced"):
+        screen.query_one("#advanced").collapsed = False
+        await pilot.pause()
     menu = screen.query_one("#actions", OptionList)
     menu.highlighted = index
     menu.focus()
@@ -38,6 +41,7 @@ async def choose(pilot, screen, index):
 
 
 async def submit(app, pilot, values, *, confirm=True):
+    await pilot.pause()  # A button may just have mounted this modal.
     form = app.screen
     assert isinstance(form, ReviewForm)
     for key, value in values.items():
@@ -55,10 +59,16 @@ async def submit(app, pilot, values, *, confirm=True):
     # Mouse coordinates must follow settled layout, and dismissal callbacks
     # must register their workers before we wait for the operation to finish.
     await pilot.wait_for_scheduled_animations()
+    save_button = form.query_one("#save")
+    if save_button.has_class("-active"):
+        # Textual ignores repeat clicks during its previous press animation.
+        await pilot.pause(save_button.active_effect_duration)
     assert await pilot.click("#save")
     await pilot.wait_for_scheduled_animations()
-    await app.workers.wait_for_complete()
-    await pilot.pause()
+    # Confirmed answers may schedule a second local generation worker.
+    while app.workers:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
 
 
 @pytest.mark.parametrize("action", ["cancel-click", "cancel-enter", "escape", "submit", "details-cancel"])

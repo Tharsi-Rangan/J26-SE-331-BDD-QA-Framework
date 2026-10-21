@@ -83,6 +83,7 @@ class DeterministicSubstitutionBackend:
     1. modal_normalization: replaces weak modals (may, can, could, should) with shall.
     2. vague_qualifier_removal: substitutes vague terms with measurable values from SRS chunks.
     3. placeholder_substitution: resolves placeholders with user-confirmed clarification answers.
+    4. human_span_substitution: uses exact spans from active persisted human answers.
     """
 
     def __init__(self, *, structural_only_alternative: bool = False):
@@ -123,6 +124,10 @@ class DeterministicSubstitutionBackend:
         if placeholder_candidate and placeholder_candidate["text"] != requirement_text:
             candidates.append(placeholder_candidate)
 
+        human_candidate = self._apply_human_span_substitution(requirement_text, clarification_answers)
+        if human_candidate:
+            candidates.append(human_candidate)
+
         # Deduplicate candidates by text preserving order
         unique_candidates: list[dict[str, Any]] = []
         seen_texts: set[str] = set()
@@ -133,6 +138,52 @@ class DeterministicSubstitutionBackend:
                 unique_candidates.append(cand)
 
         return unique_candidates[:max_candidates]
+
+    def _apply_human_span_substitution(self, text: str, answers: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """Propose literal replacements; verified workflow validation still owns trust."""
+        replacements = {}
+        evidence = []
+        for answer in answers:
+            if not isinstance(answer, dict):
+                continue
+            span, value = answer.get("replaces_span"), answer.get("answer")
+            if not isinstance(span, str) or not span.strip():
+                continue
+            # Plain generation inputs and unpersisted/proposed answers cannot
+            # opt in to this strategy merely by supplying replacement text.
+            if (answer.get("provenance", {}).get("kind") != "human_provided"
+                    or answer.get("provenance", {}).get("source") == "generation_only_action_json"
+                    or not all(isinstance(answer.get(key), str) and answer[key].strip()
+                               for key in ("answer_id", "question_id", "requirement_id", "actor_id", "event_id", "snapshot_id"))
+                    or answer["actor_id"] == "unknown"):
+                continue
+            if not isinstance(value, str) or not value.strip() or clarification_questions_for(value):
+                continue
+            start = text.find(span)
+            end = start + len(span)
+            if (start < 0 or text.find(span, start + 1) >= 0
+                    or start > 0 and text[start - 1].isalnum() and span[0].isalnum()
+                    or end < len(text) and text[end].isalnum() and span[-1].isalnum()):
+                raise ValueError("Human replacement span must match the original wording unambiguously and exactly once")
+            if span in replacements and replacements[span][2] != value:
+                raise ValueError("Conflicting active human answers for the same replacement span; revise the clarifications")
+            replacements[span] = (start, end, value)
+            evidence.append(copy.deepcopy(answer))
+        if not replacements:
+            return None
+        ordered = sorted(replacements.values())
+        if any(right[0] < left[1] for left, right in zip(ordered, ordered[1:])):
+            raise ValueError("Overlapping human replacement spans require clarification; no substitution made")
+        if len({item["requirement_id"] for item in evidence}) != 1:
+            raise ValueError("Human replacement answers must belong to one requirement")
+        candidate = text
+        for start, end, value in reversed(ordered):
+            candidate = candidate[:start] + value + candidate[end:]
+        if " ".join(candidate.split()) == " ".join(text.split()):
+            return None
+        return {"text": candidate, "strategy": "human_span_substitution",
+                "source_evidence": {"kind": "clarification_answers", "source": "user_supplied",
+                                    "items": evidence, "human_review_required": True}}
 
     def _apply_modal_normalization(
         self,
@@ -279,6 +330,43 @@ class DeterministicSubstitutionBackend:
         }
 
 
+def _workflow_blocker_details(requirement, record=None, events=()):
+    """Explain an already blocked requirement; never decide eligibility."""
+    from c1_requirement_quality.validation_lifecycle import clarification_resolution
+    record = record or {}
+    questions = (clarification_resolution(record, requirement["original_text"], [])["unresolved_questions"]
+                 if record else [])
+    if record.get("escalation_active"):
+        reason = "workflow_escalation"
+        explanation = "Human escalation is active. Review its evidence and resolve it before generating candidates."
+        actions = [e.get("payload", {}) for e in reversed(events)
+                   if e.get("requirement_id") == requirement["requirement_id"]
+                   and e.get("payload", {}).get("workflow_action") == "escalate"]
+        recorded = actions[0].get("reason") if actions else None
+        conflicts = requirement.get("consistency", {}).get("conflicts", [])
+        if isinstance(recorded, str) and recorded.strip():
+            explanation += "\nRecorded escalation reason: " + recorded
+        elif conflicts:
+            explanation += "\n" + "\n".join(c["explanation"] for c in conflicts)
+        else:
+            explanation += "\nNo detailed escalation reason is recorded here; inspect the retained evidence."
+        action = "Escalate / resolve escalation"
+    elif questions:
+        reason = "workflow_unanswered_clarification"
+        explanation = "Complete the saved clarification before generating rewrite candidates."
+        action = "Answer clarification"
+    elif record.get("clarification_requested"):
+        reason = "workflow_clarification_requested"
+        explanation = "Human clarification was requested. Add or revise the requested clarification before generating candidates."
+        action = "Answer clarification" if record.get("questions") else "Add clarification question manually"
+    else:
+        reason = "workflow_blocked"
+        explanation = "The current workflow blocks generation. Inspect its retained review state before retrying."
+        action = "View evidence and diagnostics"
+    return {"blocked_reason": reason, "open_questions": questions,
+            "blocker_explanation": explanation, "recommended_action": action}
+
+
 def check_eligibility(
     requirement: dict[str, Any],
     clarification_answers: list[dict[str, str]],
@@ -415,6 +503,7 @@ def generate_candidate_suggestions(
     backend: GeneratorBackend | None = None,
     grounding_mode: str = "lexical",
     workflow_blocked_ids: set[str] | None = None,
+    workflow_blocker_details: dict[str, dict[str, Any]] | None = None,
     workflow_rejected_ids: set[str] | None = None,
     workflow_records: dict[str, Any] | None = None,
     consistency_context: dict[str, Any] | None = None,
@@ -479,10 +568,24 @@ def generate_candidate_suggestions(
                     req_answers.append(ans_item)
 
         is_eligible, blocked_reason, open_questions = check_eligibility(req, req_answers)
+        details = {}
         if req_id in (workflow_blocked_ids or set()):
-            is_eligible, blocked_reason = False, "workflow_escalation"
+            # Diagnostic metadata cannot add or remove a generation block.
+            details = ((workflow_blocker_details or {}).get(req_id) or
+                       _workflow_blocker_details(req, (workflow_records or {}).get(req_id)))
+            is_eligible, blocked_reason = False, details["blocked_reason"]
+            open_questions = details["open_questions"]
 
         if not is_eligible:
+            if not details:
+                conflict = blocked_reason == "tier3_conflict"
+                details = {"blocker_explanation": (
+                    "A confirmed requirement conflict needs human resolution before generating candidates."
+                    if conflict else "Complete the unanswered clarification before generating rewrite candidates."),
+                    "recommended_action": "Review consistency comparisons" if conflict else "Answer clarification"}
+                if conflict:
+                    details["blocker_explanation"] += "\n" + "\n".join(
+                        c["explanation"] for c in req.get("consistency", {}).get("conflicts", []))
             blocked_count += 1
             output_requirements.append({
                 "requirement_id": req_id,
@@ -495,7 +598,9 @@ def generate_candidate_suggestions(
                 "ranked_candidates": [],
                 "diagnostic_suggestions": [],
                 "rejected_candidates": [],
-                "zero_candidates_reason": f"Requirement generation blocked: {blocked_reason}",
+                "zero_candidates_reason": details["blocker_explanation"],
+                "blocker_explanation": details["blocker_explanation"],
+                "recommended_action": details["recommended_action"],
             })
             continue
 
@@ -805,6 +910,9 @@ def generate_candidates_run(
         backend=backend,
         requirement_ids=requirement_ids,
         workflow_blocked_ids={rid for rid, record in workflow_state["requirements"].items() if record["escalation_active"]},
+        workflow_blocker_details={row["requirement_id"]: _workflow_blocker_details(
+            row, workflow_state["requirements"][row["requirement_id"]], workflow_state.get("events", []))
+            for row in artifact["requirements"] if workflow_state["requirements"][row["requirement_id"]]["escalation_active"]},
         workflow_rejected_ids={cid for record in workflow_state["requirements"].values()
                                for cid, candidate in record["candidates"].items() if candidate["status"] == "REJECTED"},
         workflow_records=workflow_state["requirements"] if clarification_answers_path is None else None,

@@ -53,6 +53,19 @@ c1 run --srs <file> --out runs/<RUN-DIRECTORY> --run-id <RUN-ID> --registry <reg
 pytest
 ```
 
+On Windows, use a fresh short temporary base for the workflow tests. A deeply
+nested `--basetemp` can exceed the legacy Windows path limit when publication
+copies digest-named candidate evidence into a snapshot. From this package:
+
+```powershell
+$c1TestBase = Join-Path ([IO.Path]::GetTempPath()) ("c1-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+if (Test-Path -LiteralPath $c1TestBase) { throw "Choose a new test directory" }
+.\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider --basetemp $c1TestBase tests/test_tui.py
+```
+
+Each invocation must use a new base: pytest clears an explicitly supplied
+`--basetemp` before running. Never point it at saved sessions or research data.
+
 ### DOCX requirement classification
 
 DOCX paragraph and table candidates use statement meaning, section context and

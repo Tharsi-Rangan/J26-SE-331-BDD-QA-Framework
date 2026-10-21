@@ -49,6 +49,30 @@ def test_registration_and_restart_without_inference(saved):
     assert all(instance.released for instance in control["instances"])
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows legacy path-length regression")
+def test_long_evidence_directory_registers_reference_and_reopens(context, tmp_path):
+    artifact, source, rid, _, control, factory = context
+    root = tmp_path / "sessions"
+    # Match the 229-character evidence directory from the failing UI journey.
+    padding = 229 - len(str(root)) - 1 - len("/candidate_evidence/" + "x" * 64)
+    assert 0 < padding <= 255, "Run this boundary test with a short, unique --basetemp"
+    session = DemoSession.create(root / ("x" * padding), artifact=artifact, source=source)
+    original = session.current.read_bytes(), session.source.read_bytes()
+    digest = session.validate_candidate_evidence(rid, TEXT, analyser_factory=factory)
+    event = session.events[-1]
+    reference = candidate_evidence_path(session.workspace, event["reference"])
+    assert len(str(reference.parent)) == 229 and len(str(reference)) < 260
+    record = json.loads(reference.read_bytes())
+    evidence = candidate_evidence_path(session.workspace, record["evidence"])
+    reopened = DemoSession(session.workspace, analyser_factory=factory)
+    restored = reopened.candidate_grounding_context(analyser_factory=factory)
+    assert restored.receipts == {service.stable_candidate_id(rid, TEXT): (evidence, digest)}
+    assert control["analyses"] == 1
+    assert {p.name for p in reference.parent.iterdir()} == {"evidence.json", "reference.json"}
+    assert (reopened.current.read_bytes(), reopened.source.read_bytes()) == original
+    assert not reopened.approval_intents() and not reopened.read()[0]["requirements"][0]["bdd_ready"]
+
+
 def test_reference_modified_before_journal_cannot_promote_contradiction(context, tmp_path, monkeypatch):
     from c1_requirement_quality import demo_workflow as demo
     artifact, source, rid, _, control, factory = context

@@ -21,6 +21,10 @@ Button { margin: 0 1; }
 #requirement-text { padding: 1 2; }
 #details-scroll { height: 1fr; }
 #actions { height: 12; border-top: solid $primary; }
+#advanced { height: auto; padding: 0; }
+#guided-buttons { height: auto; min-height: 3; }
+#review-guidance { height: auto; padding: 0 1; color: $accent; }
+#recommendation { height: auto; padding: 1 2; }
 #operation-status, #analysis-result { height: auto; padding: 1 2; color: $warning; }
 #stages { height: auto; padding: 1 2; }
 #analysis-details { height: 1fr; }

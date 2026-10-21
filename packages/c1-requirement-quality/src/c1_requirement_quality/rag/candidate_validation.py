@@ -268,7 +268,8 @@ def validate_candidate_run(input_path: Path, source: Path, requirement_id: str,
         raise ValueError("Candidate validation context changed; no sidecar published")
     encoded = _canonical(record) + b"\n"
     out.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, name = tempfile.mkstemp(prefix=".c1-candidate-validation-pending-", dir=out.parent)
+    # Keep the staging name shorter than evidence.json on legacy Windows paths.
+    descriptor, name = tempfile.mkstemp(prefix=".cv-", dir=out.parent)
     with os.fdopen(descriptor, "wb") as stream:
         stream.write(encoded)
         stream.flush()

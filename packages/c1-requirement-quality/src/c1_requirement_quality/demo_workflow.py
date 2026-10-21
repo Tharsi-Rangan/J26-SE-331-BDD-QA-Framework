@@ -5,6 +5,7 @@ import copy
 import hashlib
 import json
 import os
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Any, Callable
@@ -47,12 +48,12 @@ def _verified_journal(workspace: Path, anchor=None) -> list[dict[str, Any]]:
 def _write(path: Path, value: Any) -> None:
     """Atomically publish a new journal/action file, never replace existing content."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Keep the exclusive staging name independent of the destination filename.
-    # Candidate evidence directories already contain a full SHA-256; appending
-    # both the destination name and UUID can exceed Windows MAX_PATH.
-    pending = path.with_name(".pending-" + uuid.uuid4().hex)
+    # Reserve a short exclusive staging name beside the destination. A full
+    # UUID can exceed Windows MAX_PATH even when reference.json itself fits.
+    descriptor, name = tempfile.mkstemp(prefix=".p-", dir=path.parent)
+    pending = Path(name)
     binary = isinstance(value, bytes)
-    with pending.open("xb" if binary else "x", encoding=None if binary else "utf-8") as stream:
+    with os.fdopen(descriptor, "wb" if binary else "w", encoding=None if binary else "utf-8") as stream:
         if binary:
             stream.write(value)
         else:
@@ -460,7 +461,7 @@ class DemoSession:
                 "draft_sha256": _hash(_canonical(state)),
                 "verification_policy": verification_policy()}
 
-    def _review_evaluation(self, rid, state, *, review_version=2):
+    def _review_evaluation(self, rid, state, *, review_version=2, candidate_id=None):
         """Recheck receipt against sealed P; draft answers never become SRS evidence."""
         from c1_requirement_quality.workflow_persistence import (
             _candidate_snapshot_identity, _read_candidate_reference, candidate_evidence_path,
@@ -472,7 +473,7 @@ class DemoSession:
         data, text, manifest, parent = self.read()
         row = next(r for r in data["requirements"] if r["requirement_id"] == rid)
         record = state["requirements"][rid]
-        cid = record["selected_candidate_id"]
+        cid = candidate_id if candidate_id is not None else record["selected_candidate_id"]
         candidate = record["candidates"].get(cid)
         if candidate is None or candidate["status"] == "REJECTED":
             raise ValueError("Select a non-rejected candidate before approval intent")
@@ -549,13 +550,34 @@ class DemoSession:
         allowed = {"requirement_id", "selected_candidate_text", "selected_candidate_id", "candidate_texts",
                    "clarification_questions", "clarification_answers", "question_actions", "workflow_action", "human_decision"}
         if event["review_version"] == 2:
-            allowed |= {"consistency_review", "resolution", "reason"}
+            allowed |= {"consistency_review", "resolution", "reason", "candidate_proposals", "candidate_validation_failure"}
         if not isinstance(action, dict) or set(action) - allowed:
             raise ValueError("Unsupported initial-RAG review action")
         rid = action.get("requirement_id")
         if rid not in state["requirements"]:
             raise ValueError("Unknown review requirement")
         record = state["requirements"][rid]
+        # Proposal metadata is advisory history, never validation authority.
+        if "candidate_proposals" in action:
+            proposals = action["candidate_proposals"]
+            if (set(action) != {"requirement_id", "candidate_proposals"}
+                    or not isinstance(proposals, list) or len(proposals) > 3):
+                raise ValueError("Record at most three candidate proposals separately")
+            for proposal in proposals:
+                if (not isinstance(proposal, dict) or not isinstance(proposal.get("text"), str)
+                        or not proposal["text"].strip()):
+                    raise ValueError("Candidate proposal text must be nonempty")
+                cid = stable_candidate_id(rid, proposal["text"])
+                candidate = record["candidates"].setdefault(cid, {"text": proposal["text"], "status": "PROPOSED"})
+                candidate.setdefault("proposal", copy.deepcopy(proposal))
+        if "candidate_validation_failure" in action:
+            failure = action["candidate_validation_failure"]
+            if (set(action) != {"requirement_id", "candidate_validation_failure"}
+                    or not isinstance(failure, dict) or set(failure) != {"candidate_id", "reason"}
+                    or failure["candidate_id"] not in record["candidates"]
+                    or not isinstance(failure["reason"], str) or not failure["reason"].strip()):
+                raise ValueError("Validation failure must identify a retained candidate and reason")
+            record["candidates"][failure["candidate_id"]]["validation_error"] = failure["reason"]
         decision = action.get("human_decision")
         work = action.get("workflow_action")
         work_values = {None, "request_clarification", "reopen"}
@@ -706,6 +728,51 @@ class DemoSession:
         checked = self._review_evaluation(requirement_id, state)
         return {**checked, "approval_eligible": self._approval_is_eligible(checked, state["requirements"][requirement_id])}
 
+    def review_recommendation(self, requirement_id):
+        """Preview the unchanged approval checks, conditional on explicit human review.
+
+        Neither the selection nor a human-review/approval decision is persisted.
+        Receipts and current human facts are independently verified before the
+        existing ranker orders eligible previews. This never runs inference.
+        """
+        from c1_requirement_quality.rewrite_generator import _rank_candidates
+        data, _, _, state = self.review_read()
+        row = next(r for r in data["requirements"] if r["requirement_id"] == requirement_id)
+        record = state["requirements"][requirement_id]
+        eligible, blocked = [], []
+        for cid, candidate in record["candidates"].items():
+            if candidate["status"] == "REJECTED":
+                continue
+            try:
+                checked = self._review_evaluation(requirement_id, state, candidate_id=cid)
+                if self._approval_is_eligible(checked, record):
+                    eligible.append({"candidate_id": cid, "text": candidate["text"],
+                        "quality_findings": checked["evaluation"]["quality_findings"],
+                        "grounding": checked["evaluation"]["grounding"], "consistency": checked["consistency"],
+                        "tier": checked["tier"], "validation": checked["validation"], "assessment": checked,
+                        "source_evidence": copy.deepcopy(candidate.get("proposal", {}).get("source_evidence", {}))})
+                else:
+                    reasons = [r["explanation"] for r in checked["validation"]["bdd_readiness"]["reasons"]]
+                    blocked.append({"candidate_id": cid, "text": candidate["text"],
+                        "reason": "; ".join(reasons) or checked["tier"]["explanation"]})
+            except (ValueError, OSError, RuntimeError) as error:
+                reason = str(error)
+                try:
+                    status = self.candidate_validation_status(requirement_id, cid)
+                except (ValueError, OSError, RuntimeError):
+                    status = {"state": "UNVALIDATED"}
+                needs_validation = status["state"] != "COMPLETED"
+                if not needs_validation:
+                    reason = "Validation completed / " + status.get("verdict", "unassessed") + ". Current check: " + reason
+                elif candidate.get("validation_error"):
+                    reason = "Last validation attempt: " + candidate["validation_error"] + "\nCurrent check: " + reason
+                blocked.append({"candidate_id": cid, "text": candidate["text"],
+                                "reason": reason, "needs_validation": needs_validation})
+        ranked = _rank_candidates(eligible, row["defects"], row["original_text"], row["tier"])
+        return {"requirement_id": requirement_id, "candidates": ranked, "blocked": blocked,
+                "recommended_candidate_id": ranked[0]["candidate_id"] if ranked else None,
+                "requires_explicit_human_review": True, "approval_authorized": False}
+
     def review_action(self, action, reviewer, confirmed):
         """Record a draft or approval intent; never call refinement publication."""
         from datetime import datetime, timezone
@@ -802,6 +869,14 @@ class DemoSession:
                 proposals = generate(*args, **kwargs)[:3]
                 rid = generation_ids[self.index]
                 self.index += 1
+                retained = session.review_read()[3]["requirements"][rid]["candidates"]
+                new = [p for p in proposals if stable_candidate_id(rid, p["text"]) not in retained]
+                if new:
+                    session.review_action({"requirement_id": rid, "candidate_proposals": new},
+                                          "system:" + str(getattr(generator, "generation_kind", "deterministic-generator")), True)
+                    # Human evidence reconstruction must see the same draft as
+                    # the independent evaluator, including the retained proposals.
+                    draft["requirements"].update(session.review_read()[3]["requirements"])
                 for proposal in proposals:
                     cid = stable_candidate_id(rid, proposal["text"])
                     if cid not in context.receipts:
@@ -814,7 +889,7 @@ class DemoSession:
         draft = self.review_read()[3]
         from c1_requirement_quality.workflow_persistence import current_answer_actions
         from c1_requirement_quality.effective_consistency import context_from_state
-        from c1_requirement_quality.rewrite_generator import check_eligibility
+        from c1_requirement_quality.rewrite_generator import check_eligibility, _workflow_blocker_details
         answers = current_answer_actions(draft)
         blocked = {rid for rid, record in draft["requirements"].items()
                    if record["escalation_active"] or record["clarification_requested"]}
@@ -833,17 +908,17 @@ class DemoSession:
             clarification_answers=answers, workflow_records=draft["requirements"],
             consistency_context=context_from_state(draft), requirement_ids=requirement_ids,
             workflow_blocked_ids=blocked,
+            workflow_blocker_details={row["requirement_id"]: _workflow_blocker_details(
+                row, draft["requirements"][row["requirement_id"]], draft.get("events", []))
+                for row in data["requirements"] if row["requirement_id"] in blocked},
             workflow_rejected_ids={cid for record in draft["requirements"].values()
                                    for cid, c in record["candidates"].items() if c["status"] == "REJECTED"},
             grounding_context=context, workflow_context=VerifiedWorkflowContext(self.current, self.source))
         result.update(input_sha256=manifest["artifact_sha256"], source_sha256=manifest["sha256"],
                       workflow_sha256=manifest["workflow_sha256"],
                       review_basis_sha256=_hash(json.dumps(draft, sort_keys=True).encode()))
-        for item in result["requirements"]:
-            texts = [c["text"] for c in item["ranked_candidates"][:3]]
-            if texts:
-                self.review_action({"requirement_id": item["requirement_id"], "candidate_texts": texts},
-                                   "system:" + str(getattr(generator, "generation_kind", "deterministic-generator")), True)
+        # Proposals were retained before validation; do not append a duplicate
+        # review event after ranking or change the human-evidence anchor again.
         _write(self.workspace / "sidecars" / ("review-generation-" + uuid.uuid4().hex + ".json"), result)
         return result
 
@@ -1133,8 +1208,35 @@ class DemoSession:
         """Serialize attempts for this candidate while retaining every prior attempt."""
         name = ".validate-" + _hash(stable_candidate_id(requirement_id, candidate_text).encode())[:20] + ".lock"
         with _session_lock(self.workspace, name=name, conflict_error=FileExistsError):
-            return self._validate_candidate_evidence(requirement_id, candidate_text,
-                analyser_factory=analyser_factory, retry=retry)
+            try:
+                return self._validate_candidate_evidence(requirement_id, candidate_text,
+                    analyser_factory=analyser_factory, retry=retry)
+            except Exception as error:
+                try:
+                    cid = stable_candidate_id(requirement_id, candidate_text)
+                    candidate = self.review_read()[3]["requirements"][requirement_id]["candidates"].get(cid, {})
+                    if "proposal" in candidate and self.candidate_validation_status(requirement_id, cid)["state"] != "COMPLETED":
+                        self.review_action({"requirement_id": requirement_id, "candidate_validation_failure": {
+                            "candidate_id": cid, "reason": f"{type(error).__name__}: {error}"}}, "system:validation", True)
+                except Exception:
+                    # Retaining diagnostics cannot mask the original failure.
+                    pass
+                raise
+
+    def candidate_validation_status(self, requirement_id, candidate_id):
+        """Read verified receipt state without selecting or running inference."""
+        from c1_requirement_quality.workflow_persistence import current_candidate_references
+        from c1_requirement_quality.source_integrity import VerifiedWorkflowContext
+        candidate = self.review_read()[3]["requirements"][requirement_id]["candidates"][candidate_id]
+        refs = current_candidate_references(self.workspace, self.events,
+            VerifiedWorkflowContext(self.current, self.source), analyser_factory=self._analyser_factory,
+            candidate_id=candidate_id, allow_stale_models=True)
+        if candidate_id not in refs:
+            return {"state": "UNVALIDATED", "reason": candidate.get("validation_error") or
+                    "No current registered validation receipt. The attempt may have been interrupted."}
+        receipt = refs[candidate_id][2]
+        return {"state": receipt["completion_status"].upper(), "verdict": receipt["verdict"],
+                "reason": "; ".join(receipt["grounding"].get("errors", []))}
 
     def _validate_candidate_evidence(self, requirement_id, candidate_text, *, analyser_factory=None, retry=False):
         """Trusted registration: only this fresh producer's receipt may be retained.

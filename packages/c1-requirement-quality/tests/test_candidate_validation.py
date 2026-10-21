@@ -1,6 +1,7 @@
 """Candidate evidence records exercise the real verifier without model weights."""
 import copy
 import json
+import os
 import socket
 
 import pytest
@@ -413,6 +414,29 @@ def test_concurrent_sidecar_creation_cannot_overwrite(context, monkeypatch):
     with pytest.raises(FileExistsError):
         publish(context)
     assert context[3].read_bytes() == b"another writer"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows legacy path-length regression")
+@pytest.mark.parametrize("parent_length", [229, 245])
+def test_pending_evidence_fits_when_final_windows_path_fits(context, tmp_path, parent_length):
+    artifact, source, rid, _, control, factory = context
+    root = tmp_path / "receipts"
+    padding = parent_length - len(str(root)) - 1
+    assert 0 < padding <= 255, "Run this boundary test with a short, unique --basetemp"
+    parent = root / ("x" * padding)
+    out = parent / "evidence.json"
+    # The former staging name exceeded MAX_PATH even though the final file fits.
+    assert len(str(out)) < 260
+    assert len(str(parent / (".c1-candidate-validation-pending-" + "x" * 8))) >= 260
+    original = artifact.read_bytes(), source.read_bytes()
+    receipt = service.validate_candidate_run(artifact, source, rid,
+        "The system shall retain logs.", out, analyser_factory=factory)
+    record = service.load_candidate_validation(out, artifact, source, rid,
+        "The system shall retain logs.", expected_sha256=receipt, analyser_factory=factory)
+    assert record["verdict"] == "SUPPORTED" and record["completion_status"] == "completed"
+    assert list(parent.iterdir()) == [out]
+    assert control["analyses"] == 1
+    assert (artifact.read_bytes(), source.read_bytes()) == original
 
 
 def test_incorrect_requirement_binding_rejected(context):

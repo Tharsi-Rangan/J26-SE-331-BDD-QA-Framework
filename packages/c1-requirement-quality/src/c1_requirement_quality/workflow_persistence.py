@@ -918,9 +918,10 @@ def current_answer_actions(state: dict[str, Any]) -> list[dict[str, Any]]:
     """Reuse recorded active answers, never reopened/superseded answers or SRS facts."""
     result = []
     for rid, record in state["requirements"].items():
-        answers = {a["answer_id"]: a for a in record["answers"]}
-        current = [{"question": q["text"], "answer": answers[q["current_answer_id"]]["answer"]}
-                   for q in record["questions"].values() if q["current_answer_id"] is not None]
+        resolution = clarification_resolution(record, record["original_assessment"]["original_text"], [])
+        current = [{**copy.deepcopy(item["answer"]), "question": item["question"]["text"]}
+                   for item in resolution["active_answers"]
+                   if item["answer"].get("provenance", {}).get("kind") == "human_provided"]
         result.append({"requirement_id": rid, "clarification_answers": current})
     return result
 
