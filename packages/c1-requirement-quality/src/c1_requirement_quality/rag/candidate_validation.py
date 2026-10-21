@@ -28,8 +28,8 @@ def verification_policy() -> dict[str, Any]:
     assets and retrieval top_k are separately checked by the existing loader.
     """
     configuration = {
-        "symbolic": "obligation-and-numeric-interval-source-labels-v3",
-        "applicability": "explicit-obligation-source-labels-v3",
+        "symbolic": "literal-identifiers-and-safe-numeric-negation-v4",
+        "applicability": "literal-identifiers-and-scoped-negation-v4",
         "fact_extraction": "rule-based-no-spacy-v1",
         "placeholders": "incomplete-facts-never-supported-v1",
         "passage_aggregation": "error-contradiction-support-v1",
