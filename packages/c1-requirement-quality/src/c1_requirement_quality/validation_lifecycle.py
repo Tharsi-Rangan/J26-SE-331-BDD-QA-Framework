@@ -45,12 +45,32 @@ def whole_obligation_question(text: str) -> bool:
     return bool(re.search(r"\b(?:what|which|how)\b.*\b(?:requirement|rewrite|statement|rule|obligation|behaviou?r)\b", text, re.I))
 
 
+def answer_type_error(question: dict[str, Any], answer: dict[str, Any], original: str) -> str | None:
+    """Reject dimensionally invalid new facts without supplying stakeholder values."""
+    target = question["text"] + " " + str(answer.get("replaces_span") or "")
+    temporal = bool(re.search(r"\b(?:timeout|duration|latency|response[- ]time|quickly|promptly|rapidly)\b", target, re.I))
+    if not temporal:
+        return None
+    value = answer.get("answer", "")
+    if not isinstance(value, str):
+        return "Answer must be non-empty text."
+    value = value.strip()
+    whole = bool(re.search(r"\b(?:shall|must)\b", value, re.I))
+    duration = (re.search(r"\b\d+(?:\.\d+)?\s*(?:ms|milliseconds?|seconds?|minutes?|hours?|days?)\b", value, re.I)
+                if whole else re.match(DURATION_ANSWER.pattern + r"(?=$|[\s.])", value, re.I))
+    if value and not duration:
+        return "This question needs a duration with time units, for example 'within 2 seconds'. Sections or books are not time units."
+    return None
+
+
 def valid_answer(question: dict[str, Any], answer: dict[str, Any], original: str) -> bool:
     value = answer.get("answer")
     if (not isinstance(value, str) or not value.strip() or PLACEHOLDER.search(value)
             or value.lower().strip(" .") in {"unknown", "unspecified", "n/a", "not sure", "irrelevant", "deferred", "waived"}):
         return False
     if answer.get("question_id") != question["question_id"] or answer.get("requirement_id") != question["requirement_id"]:
+        return False
+    if answer_type_error(question, answer, original):
         return False
     prompt = question["text"].lower()
     generated = any(normal(question["text"]) == (

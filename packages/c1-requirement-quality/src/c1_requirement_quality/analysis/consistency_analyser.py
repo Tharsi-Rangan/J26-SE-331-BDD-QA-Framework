@@ -312,7 +312,7 @@ def analyse_consistency(requirements: Sequence[Mapping[str, Any]]) -> dict[str, 
         normalized.append({"requirement_id": requirement_id, "text": text})
 
     pairs = [_pair_result(left, right) for left, right in itertools.combinations(normalized, 2)]
-    incomplete = len(normalized) < 2 or any(pair["analysis_state"] == "unassessed" for pair in pairs)
+    incomplete = not normalized or any(pair["analysis_state"] == "unassessed" for pair in pairs)
     return {
         "policy_version": POLICY_VERSION,
         "analysis_state": "partially_analyzed" if incomplete else "analyzed",
@@ -351,7 +351,13 @@ def consistency_for_requirement(
                 ),
             })
 
-    if conflicts:
+    no_peers = (analysis.get("requirements_analyzed") == 1
+                and analysis.get("pairs") == [] and analysis.get("pairs_unassessed") == 0)
+    # A verified one-row document has no peer obligation to compare. This
+    # vacuous coverage result does not classify any unknown pair as consistent.
+    if no_peers:
+        status = "consistent"
+    elif conflicts:
         status = "conflict"
     elif any(pair.get("classification") == "potential_conflict" for pair in relevant):
         status = "potential_conflict"
@@ -362,7 +368,9 @@ def consistency_for_requirement(
         # conservative sentinel and record the real state in diagnostics.
         status = "potential_conflict"
 
-    if conflicts:
+    if no_peers:
+        check = "pass"
+    elif conflicts:
         check = "fail"
     elif any(pair.get("analysis_state") == "unassessed" for pair in relevant) or not relevant:
         check = "skipped"

@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -13,6 +14,34 @@ from c1_requirement_quality.analysis.consistency_analyser import POLICY_VERSION 
 
 POLICY_VERSION = "human-consistency-audit-v1"
 DECISIONS = {"not_applicable", "consistent_within_scope", "conflict_confirmed", "unresolved"}
+
+
+def review_focus(pair):
+    """Advisory ordering only; never assert applicability or clear gate coverage."""
+    from c1_requirement_quality.analysis.consistency_analyser import _numeric_constraint, _literal_numeric_scope
+    outcome = pair["current_deterministic"]
+    if outcome["classification"] == "conflict" or pair.get("decision") == "conflict_confirmed":
+        return 0, "Confirmed conflict", outcome["explanation"]
+    texts = [r["final_text"] for r in pair["requirements"]]
+    bounds = [_numeric_constraint(text) for text in texts]
+    if all(bounds) and all(re.search(r"\b(?:allow|allowed|permit|permitted)\b", t, re.I) for t in texts):
+        left, right = bounds
+        if (left["high"] is not None and right["high"] is not None and left["high"] != right["high"]
+                and left["unit"] == right["unit"] and left["unit"] is not None
+                and _literal_numeric_scope(texts[0], left) == _literal_numeric_scope(texts[1], right)):
+            return 1, "Potential policy disagreement", (
+                "Different permission ceilings for the same literal scope need an authorised policy decision. "
+                "Overlapping numeric intervals do not establish which policy is intended. "
+                "This advisory case does not change deterministic results or authorise publication.")
+    if outcome["classification"] == "potential_conflict":
+        return 1, "Potential conflict", outcome["explanation"]
+    if pair.get("decision", "unresolved") != "unresolved" or outcome["classification"] == "consistent":
+        return 4, "Reviewed / deterministic consistent", outcome["explanation"]
+    ignored = {"the", "a", "an", "shall", "must", "may", "to", "of", "and", "or", "system", "user", "users", "be", "when", "if", "allow"}
+    content = [{word.rstrip("s") for word in re.findall(r"[a-z]+", t.casefold()) if word not in ignored} for t in texts]
+    if len(content[0] & content[1]) >= 2:
+        return 2, "Related obligations, verification incomplete", outcome["explanation"]
+    return 3, "Unassessed coverage", outcome["explanation"]
 
 
 def digest(value: Any) -> str:

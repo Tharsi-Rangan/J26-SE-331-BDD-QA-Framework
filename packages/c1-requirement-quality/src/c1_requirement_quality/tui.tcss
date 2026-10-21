@@ -14,6 +14,10 @@ ModalScreen { align: center middle; background: $background 70%; }
 .buttons { height: auto; min-height: 3; }
 Button { margin: 0 1; }
 #summary { padding: 1 2; background: $primary-background; height: auto; }
+#summary-scroll { height: auto; max-height: 7; }
+#session-tools { layout: grid; grid-size: 4; grid-columns: 1fr 1fr 1fr 1fr; height: 3; }
+#session-tools Button { width: 1fr; min-width: 0; margin: 0; }
+.narrow #session-tools { grid-size: 2; grid-columns: 1fr 1fr; height: 6; }
 #review-layout { height: 1fr; }
 #requirement-list { width: 42%; min-width: 28; border-right: solid $primary; }
 #requirement-details { width: 1fr; }
@@ -34,6 +38,10 @@ Button { margin: 0 1; }
 .narrow #review-layout { layout: vertical; }
 .narrow #requirement-list { width: 100%; height: 12; }
 .narrow #requirement-details { width: 100%; height: 1fr; }
+.short #summary-scroll { max-height: 3; }
+.short #requirement-list { height: 8; }
+.short #review-guidance { max-height: 2; overflow-y: auto; }
+.short #operation-status { max-height: 2; overflow-y: auto; }
 .pair-comparison { height: auto; }
 .pair-comparison Static { width: 1fr; height: auto; padding: 1; border: round $primary; }
 .compact .pair-comparison { layout: vertical; }

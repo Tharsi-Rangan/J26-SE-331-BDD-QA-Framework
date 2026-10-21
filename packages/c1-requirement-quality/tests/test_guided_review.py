@@ -238,7 +238,8 @@ def test_guidance_preserves_unassessed_comparisons_and_next_requirement(context,
         async with app.run_test(size=size) as pilot:
             owner = app.screen
             first = owner.rid
-            assert "unresolved consistency comparisons" in owner.query_one("#review-guidance", Static).content
+            assert first in owner.blocked_consistency
+            assert first not in owner.human_consistency
             assert not owner.state["requirements"][first]["escalation_active"]
             assert await pilot.click("#next-requirement")
             await pilot.pause()
@@ -247,9 +248,12 @@ def test_guidance_preserves_unassessed_comparisons_and_next_requirement(context,
             owner.load_view()
             await pilot.pause()
             assert owner.rid == second
-            assert await pilot.click("#continue-review")
+            owner.consistency()  # Advanced inspection still exposes all unassessed coverage.
             await pilot.pause()
             assert isinstance(app.screen, ConsistencyScreen)
+            assert not app.screen.pairs
+            app.screen.query_one("#all-pairs").value = True
+            await pilot.pause()
             assert all(second in p["requirement_ids"] for p in app.screen.pairs)
             await pilot.press("escape")
             assert owner.session.review_read()[3] == before

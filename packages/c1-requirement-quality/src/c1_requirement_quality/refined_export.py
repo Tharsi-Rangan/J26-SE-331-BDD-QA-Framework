@@ -51,6 +51,16 @@ def export_refined_srs(session, out: Path, *, include_handoff: bool = False, for
     initial_by_id = {item["requirement_id"]: item for item in initial_rag}
     published_intents = [event for event in session.events if event["kind"] == "approval_intent"
         and event["sha256"] in state.get("rag_publication", {}).get("approval_intent_sha256s", [])]
+    active_intents = [event for event in session.approval_intents() if event["active"]] if manifest.get("rag_policy") else []
+    approved_unpublished = {event["action"]["requirement_id"] for event in active_intents}
+    from c1_requirement_quality.consistency_review import review_focus
+    from c1_requirement_quality.validation_lifecycle import clarification_resolution
+    cases = [{"pair_id": p["pair_id"], "requirement_ids": p["requirement_ids"],
+              "label": review_focus(p)[1], "rationale": review_focus(p)[2], "decision": p["decision"],
+              "deterministic_result": p["current_deterministic"]["classification"], "decision_effect": "none"}
+             for p in session.consistency_pairs(gate_policy=True)
+             if review_focus(p)[0] < 3 and p["decision"] in {"unresolved", "conflict_confirmed"}]
+    case_ids = {rid for case in cases for rid in case["requirement_ids"]}
     rows = []
     before = Counter()
     after = Counter()
@@ -67,11 +77,17 @@ def export_refined_srs(session, out: Path, *, include_handoff: bool = False, for
         pending = draft["requirements"][rid]
         selected = pending["candidates"].get(pending["selected_candidate_id"])
         status = "approved" if approved else "rejected" if row["human_decision"] == "rejected" or selected and selected["status"] == "REJECTED" else "unresolved"
+        unresolved = clarification_resolution(pending, row["original_text"], [])["unresolved_questions"]
+        workflow_status = ("published" if approved and row["bdd_ready"] else
+            "approved_unpublished" if rid in approved_unpublished else "rejected" if status == "rejected" else
+            "clarification_pending" if unresolved or pending["clarification_requested"] else
+            "consistency_pending" if rid in case_ids else "verification_blocked")
         rows.append({"requirement_id": rid, "source_location": row.get("source"),
             "source_document_item": next((item.doc_item_number for item in source_items
                 if item.raw_text == row["original_text"] and item.to_source_dict() == row.get("source")), None),
             "original_text": row["original_text"], "final_text": final,
-            "status": status, "human_decision": row["human_decision"],
+            "status": status, "workflow_status": workflow_status, "human_decision": row["human_decision"],
+            "unresolved_questions": unresolved,
             "tier": row["tier"] if approved else baseline.get("tier", row["tier"]),
             "defects": display_defects, "original_defects": baseline["defects"],
             "candidate_review": copy_candidates(pending["candidates"]),
@@ -99,6 +115,9 @@ def export_refined_srs(session, out: Path, *, include_handoff: bool = False, for
             "contradictions": sum(r["consistency"]["status"] == "conflict" or r["tier"] == "TIER_3_ESCALATE" for r in rows)},
         "requirements": rows}
     report["initial_rag_diagnostics"] = initial_rag
+    report["summary"]["workflow_statuses"] = dict(Counter(r["workflow_status"] for r in rows))
+    report["consistency_review_cases"] = cases
+    report["approved_unpublished_intents"] = active_intents
     intent_ids = state.get("rag_publication", {}).get("approval_intent_sha256s", [])
     report["published_candidate_checks"] = [e["eligibility"] for e in session.events
         if e["kind"] == "approval_intent" and e["sha256"] in intent_ids]
@@ -124,6 +143,7 @@ def export_refined_srs(session, out: Path, *, include_handoff: bool = False, for
         document.add_paragraph(row["final_text"])
         document.add_paragraph("Original: " + row["original_text"])
         document.add_paragraph(f"Tier: {row['tier']}; approval: {row['human_decision']}; BDD-ready: {row['bdd_ready']}.")
+        document.add_paragraph("Current workflow: " + row["workflow_status"] + ". Approval intents do not change published wording.")
         document.add_paragraph("Grounding: " + row["grounding"]["status"] + "; consistency: " + row["consistency"]["status"])
         outcomes = Counter(item.get("outcome", "unresolved") for item in (row["original_rag_evidence"] or {}).get("diagnostics", []))
         if outcomes:
@@ -134,6 +154,7 @@ def export_refined_srs(session, out: Path, *, include_handoff: bool = False, for
             document.add_paragraph("Human answer (" + answer["actor_id"] + "): " + answer["answer"])
         lines.extend(["## " + row["requirement_id"] + " — " + row["status"].upper(),
             "Original document ID: " + (row["source_document_item"] or "not specified"),
+            "Current workflow: " + row["workflow_status"],
             "Original: " + row["original_text"], "Final: " + row["final_text"],
             "Tier: " + row["tier"], "BDD-ready: " + str(row["bdd_ready"]),
             "Grounding: " + json.dumps(row["grounding"], ensure_ascii=False),
@@ -170,7 +191,7 @@ def export_refined_srs(session, out: Path, *, include_handoff: bool = False, for
             names.append("c1/validated_requirements.json")
         decisions = {"artifact": report["artifact"], "scope": report["scope"],
             "requirements": [{k: r[k] for k in ("requirement_id", "status", "human_decision",
-                "clarifications", "approval_intent_sha256s", "candidate_review")} for r in rows]}
+                "workflow_status", "unresolved_questions", "clarifications", "approval_intent_sha256s", "candidate_review")} for r in rows]}
         traceability = {"source": report["source"], "artifact": report["artifact"],
             "notice": "C2 handoff copy. Resume and provenance verification use the originating session and run family.",
             "requirements": [{k: r[k] for k in ("requirement_id", "source_document_item", "source_location",
@@ -190,5 +211,6 @@ def export_refined_srs(session, out: Path, *, include_handoff: bool = False, for
 
 
 def copy_candidates(candidates):
-    return [{"candidate_id": cid, "text": item["text"], "review_status": item["status"]}
+    return [{"candidate_id": cid, "text": item["text"], "review_status": item["status"],
+             "validation_error": item.get("validation_error"), "proposal": item.get("proposal")}
             for cid, item in candidates.items()]

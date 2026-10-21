@@ -11,7 +11,8 @@ _ID = re.compile(rf"{_LABEL}(?:[.:)])?", re.I)
 # An identifier used as the subject ("LIB-001 shall ...") is not a label.
 # Require a separately stated subject, rather than removing arbitrary ID tokens.
 _OBLIGATION = re.compile(
-    r"^(?:the\s+|an?\s+|users?\b|members?\b|administrators?\b|students?\b|librarians?\b)"
+    r"^(?:(?:when|if|unless|provided that)\s+[^,;.!?]+,\s*)?"
+    r"(?:the\s+|an?\s+|users?\b|members?\b|administrators?\b|students?\b|librarians?\b)"
     r"[^.!?;]*\b(?:shall|must|should|may|can|will)\b", re.I,
 )
 _ID_HEADERS = {"id", "requirement id", "req id"}
@@ -39,12 +40,21 @@ class SourceComparison:
 
 
 def source_comparisons(text: str) -> list[SourceComparison]:
-    """Recognize a complete two-column ID/statement table, otherwise keep text.
+    """Recognize structural requirement headings/labels and two-column tables.
 
     Table comparisons retain whole literal rows and offsets into the original
     passage. No retrieval chunks are split or renamed. Unsupported/ambiguous
     tables fall back to the unchanged passage, never guessed cell selection.
     """
+    # Plain-text headings share a retrieval block with the wrapped requirement.
+    # Recognize only a structural requirements heading plus a known ID label;
+    # retain the entire original quote and every character of the obligation.
+    heading = re.fullmatch(r"\s*(?:Functional|Non-functional) Requirements:\s*\n(?P<body>.+)", text, re.I | re.S)
+    if heading:
+        body = heading["body"]
+        comparison = obligation_text(body)
+        if comparison != body:
+            return [SourceComparison(text, comparison, 0, len(text))]
     rows = []
     offset = 0
     for line in text.splitlines(keepends=True):

@@ -156,7 +156,13 @@ class FactExtractor:
         facts: list[Fact] = []
 
         for clause_text, start_offset, end_offset in clause_spans:
-            tokens = set(re.findall(r"\b[a-z']+\b", clause_text.lower()))
+            # Quoted output and conditional context do not negate the main
+            # obligation. Keep them verbatim in the fact/target/conditions.
+            polarity_text = re.sub(r'"[^"\n]*"|“[^”\n]*”|(?<!\w)\x27[^\x27\n]+\x27(?!\w)', ' ', clause_text)
+            polarity_text = CONDITION_PATTERN.sub(
+                lambda m: m.group(0) if re.search(r"\b(?:shall|must|should|may|can|will|cannot)\b", m.group(0), re.I) else ' ',
+                polarity_text)
+            tokens = set(re.findall(r"\b[a-z']+\b", polarity_text.lower()))
             is_negated = bool(tokens & NEGATION_TOKENS)
 
             nums = tuple(NUMBER_PATTERN.findall(clause_text))

@@ -115,6 +115,43 @@ def recommendation_text(original, result):
     return text
 
 
+def workflow_overview(rows, state, published_ids, approved_ids, conflicts, comparisons, recommendations):
+    """Display projection only. Tier labels never grant workflow authority."""
+    ids = {r["requirement_id"] for r in rows}
+    clarification, escalation, rejected, candidate_blocked = set(), set(), set(), set()
+    questions = 0
+    for row in rows:
+        rid = row["requirement_id"]
+        record = state["requirements"][rid]
+        unresolved = clarification_resolution(record, row["original_text"], [])["unresolved_questions"]
+        questions += len(unresolved)
+        if unresolved or record["clarification_requested"]:
+            clarification.add(rid)
+        if record["escalation_active"]:
+            escalation.add(rid)
+        selected = record["candidates"].get(record.get("selected_candidate_id"))
+        if record.get("human_decision") == "rejected" or selected and selected["status"] == "REJECTED":
+            rejected.add(rid)
+        preview = recommendations.get(rid)
+        if record["candidates"] and (not preview or not preview.get("recommended_candidate_id")):
+            candidate_blocked.add(rid)
+        if row["grounding"]["status"] != "supported":
+            candidate_blocked.add(rid)
+    consistency = {rid for pair in conflicts + comparisons for rid in pair["requirement_ids"]}
+    conflict_ids = {rid for pair in conflicts for rid in pair["requirement_ids"]}
+    ready = {rid for rid, result in recommendations.items() if result.get("recommended_candidate_id")}
+    blocked = (clarification | consistency | escalation | rejected | candidate_blocked) - published_ids
+    ready = ((ready - blocked) | approved_ids) - published_ids
+    automatic = ids - clarification - escalation - conflict_ids - rejected - published_ids - approved_ids
+    automatic -= {rid for rid, record in state["requirements"].items() if record["candidates"]}
+    return {"all": ids, "clarification": clarification - published_ids,
+            "consistency": consistency - published_ids, "ready": ready,
+            "blocked": blocked, "published": published_ids, "rejected": rejected - published_ids,
+            "automatic": automatic, "approved": approved_ids - published_ids,
+            "open_questions": questions, "conflict_ids": conflict_ids,
+            "tiers": Counter(r["tier"] for r in rows), "findings": sum(len(r["defects"]) for r in rows)}
+
+
 class BackScreen(Screen):
     BINDINGS = [("escape", "back", "Back"), ("ctrl+s", "pause", "Save / dashboard"), ("f1", "help", "Help")]
 
@@ -160,13 +197,14 @@ class ReviewForm(ModalScreen):
     BINDINGS = [("escape", "cancel", "Cancel")]
 
     def __init__(self, title, fields, *, explanation="", evidence=None, require_confirmation=True,
-                 details=None, allow_save=True, pair=None):
+                 details=None, allow_save=True, pair=None, validate=None):
         super().__init__()
         self.heading, self.fields, self.explanation = title, fields, explanation
         self.evidence = evidence
         self.require_confirmation = require_confirmation
         self.details, self.allow_save = details, allow_save
         self.pair = pair
+        self.validate = validate
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog"):
@@ -179,9 +217,12 @@ class ReviewForm(ModalScreen):
                 yield Static(self.explanation, markup=False)
                 for field in self.fields:
                     yield Label(field["label"])
-                    if "options" in field:
+                    if "multi_options" in field:
+                        yield SelectionList(*[(Text(label), value, False) for label, value in field["multi_options"]], id=field["id"])
+                    elif "options" in field:
                         yield Select([(Text(label), value) for label, value in field["options"]],
-                                     id=field["id"], allow_blank=True, prompt="Choose explicitly")
+                                     id=field["id"], value=field.get("value", Select.NULL),
+                                     allow_blank=True, prompt="Choose explicitly")
                     elif field.get("multiline"):
                         yield TextArea(field.get("value", ""), id=field["id"], soft_wrap=True)
                     else:
@@ -209,18 +250,23 @@ class ReviewForm(ModalScreen):
         values = {}
         for field in self.fields:
             widget = self.query_one("#" + field["id"])
-            value = widget.text if isinstance(widget, TextArea) else widget.value
+            value = widget.selected if isinstance(widget, SelectionList) else widget.text if isinstance(widget, TextArea) else widget.value
             if isinstance(widget, Select) and widget.is_blank():
                 value = ""
-            if not str(value).strip() and not field.get("optional"):
+            if (not value or isinstance(value, str) and not value.strip()) and not field.get("optional"):
                 self.query_one("#form-error", Static).update("Complete: " + field["label"])
                 return
-            values[field["id"]] = str(value).strip()
+            values[field["id"]] = value if isinstance(value, list) else str(value).strip()
         if self.require_confirmation and not self.query_one("#confirmed", Checkbox).value:
             self.query_one("#form-error", Static).update("Explicit confirmation is required. Nothing has been saved.")
             return
         if self.evidence is not None:
             values["evidence_refs"] = self.query_one("#evidence", SelectionList).selected
+        if self.validate:
+            error = self.validate(values)
+            if error:
+                self.query_one("#form-error", Static).update(error)
+                return
         self.dismiss(values)
 
     def action_cancel(self):
@@ -500,6 +546,10 @@ class AnalysisScreen(BackScreen):
 
 
 class SessionScreen(BackScreen):
+    QUEUES = [("All", "all"), ("Clarification", "clarification"),
+              ("Conflicts / consistency decisions", "consistency"),
+              ("Ready for approval", "ready"), ("Verification blocked", "blocked"),
+              ("Published", "published")]
     ACTIONS = ["View evidence and diagnostics", "Generate clarification questions (offline)",
         "Answer / revise clarification", "Generate rewrite candidates (offline)", "Compare / select / edit candidates",
         "Write manual rewrite", "Review consistency comparisons", "Approve selected requirement",
@@ -514,12 +564,20 @@ class SessionScreen(BackScreen):
         self.rid = None
         self.busy = False
         self.recommendations = {}
+        self.queue = "all"
 
     def compose(self) -> ComposeResult:
         yield Header()
-        yield Static("", id="summary", markup=False)
+        with Horizontal(id="session-tools"):
+            yield Button("Prepare local", id="prepare-batch")
+            yield Button("Eligible review", id="eligible-review")
+            yield Button("Approve selected", id="approve-batch")
+            yield Button("Results / export", id="final-results")
+        with VerticalScroll(id="summary-scroll"):
+            yield Static("", id="summary", markup=False)
         with Horizontal(id="review-layout"):
             with Vertical(id="requirement-list"):
+                yield Select(self.QUEUES, value="all", allow_blank=False, id="review-queue")
                 yield Input(placeholder="Search ID or requirement text", id="search")
                 yield DataTable(id="requirements", cursor_type="row")
             with Vertical(id="requirement-details"):
@@ -539,7 +597,7 @@ class SessionScreen(BackScreen):
         self._view_lock = _session_lock(self.session.workspace, name=".view-" + uuid.uuid4().hex + ".lock")
         self._view_lock.__enter__()
         table = self.query_one(DataTable)
-        table.add_columns("Requirement", "Tier", "Decision", "Ready")
+        table.add_columns("Requirement", "Tier", "Current workflow")
         self.load_view()
         table.focus()
         if self.session.pending and not self.results_only:
@@ -550,6 +608,9 @@ class SessionScreen(BackScreen):
                 "label": "Recovery action", "options": [("Verify and adopt already published output", "adopt"),
                     ("Cancel pending operation, retain all files", "cancel")]}],
                 explanation="No API request, inference or decision is replayed. Adoption requires a verified prepared child."), recover)
+        elif (self.app.auto_prepare and not self.results_only and self.manifest.get("rag_policy")
+              and not any((self.session.workspace / "sidecars").glob("local-preparation-start-*.json"))):
+            self.call_later(self.prepare_batch)
 
     def on_unmount(self):
         if hasattr(self, "_view_lock"):
@@ -563,50 +624,81 @@ class SessionScreen(BackScreen):
         self.basis = basis
         rows = self.data["requirements"]
         published = self.session.read()[0]["requirements"]
-        tiers = Counter(r["tier"] for r in rows)
-        unresolved = sum(len(clarification_resolution(self.state["requirements"][r["requirement_id"]], r["original_text"], [])["unresolved_questions"]) for r in rows)
-        ready = sum(r["bdd_ready"] for r in published)
         self.approved_ids = {e["action"]["requirement_id"] for e in self.session.approval_intents() if e["active"]} if self.manifest.get("rag_policy") else set()
-        approved = len(self.approved_ids)
         self.published_ids = {r["requirement_id"] for r in published if r["bdd_ready"]}
         from .wizard import _categorize_consistency_pairs
         peers = self.session._review_peers(self.state) if self.manifest.get("rag_policy") else rows
         conflicts, comparisons, _ = _categorize_consistency_pairs(self.session, peers, self.state)
+        self.conflicts, self.comparisons = conflicts, comparisons
+        from .consistency_review import review_focus
+        self.review_pairs = self.session.consistency_pairs(gate_policy=True)
+        self.focus_pairs = [p for p in self.review_pairs if review_focus(p)[0] < 3
+                            and p.get("decision", "unresolved") in {"unresolved", "conflict_confirmed"}]
+        self.human_consistency = {rid for p in self.focus_pairs for rid in p["requirement_ids"]}
         self.blocked_consistency = {rid for pair in conflicts + comparisons for rid in pair["requirement_ids"]}
-        accepted = sum(r["human_decision"] in {"approved", "edited", "not_required"} for r in published)
-        self.query_one("#summary", Static).update(
-            f"{self.manifest['original_filename']} · {len(rows)} requirements · "
-            f"{sum(len(r['defects']) for r in rows)} rule findings · tiers {tiers.get('TIER_1_AUTO_REFINE', 0)}/{tiers.get('TIER_2_CLARIFY', 0)}/{tiers.get('TIER_3_ESCALATE', 0)}\n"
-            f"Pending clarifications: {unresolved} · current approval intents: {approved} · published BDD-ready: {ready}/{len(rows)}\n"
-            f"Unresolved comparisons: {len(comparisons)} · confirmed conflicts: {len(conflicts)} · accepted decisions: {accepted}\n"
-            f"Export readiness: {'complete authenticated snapshot' if ready == len(rows) else 'inspection / partial handoff; incomplete rows stay non-ready'}\n"
-            f"Saved: {self.session.workspace}" + (" · RESULTS VIEW" if self.results_only else "")
-            + ("\nHistorical reviews retained: old policy approvals are audit-only. Any new approval requires current-policy candidate validation." if self.session.historical_review else ""))
+        self.refresh_overview()
         self.filter_rows(self.query_one("#search", Input).value)
+
+    def refresh_overview(self):
+        self.overview = workflow_overview(self.data["requirements"], self.state, self.published_ids,
+            self.approved_ids, self.conflicts, self.comparisons, self.recommendations)
+        self.overview["consistency"] = self.human_consistency - self.published_ids
+        self.overview["blocked"] |= self.human_consistency - self.published_ids
+        self.overview["ready"] -= self.human_consistency
+        view, tiers = self.overview, self.overview["tiers"]
+        self.query_one("#summary", Static).update(
+            f"{self.manifest['original_filename']} · {len(view['all'])} requirements · {view['findings']} quality findings\n"
+            f"Persisted tiers: Tier 1 {tiers['TIER_1_AUTO_REFINE']} · Tier 2 {tiers['TIER_2_CLARIFY']} · Tier 3 {tiers['TIER_3_ESCALATE']}\n"
+            f"Needs clarification: {len(view['clarification'])} requirements / {view['open_questions']} unresolved questions · "
+            f"Consistency review: {len(view['consistency'])} requirements ({len(self.conflicts)} confirmed conflicts; {len(self.comparisons)} unassessed/unresolved pairs)\n"
+            f"Eligible recommendations: {len(view['ready'] - view['approved'])} · Approved unpublished: {len(view['approved'])} · "
+            f"Published BDD-ready: {len(view['published'])} · Blocked: {len(view['blocked'])} · Rejected: {len(view['rejected'])}\n"
+            f"Local checks pending: {len(view['automatic'])}. Counts are unique per queue; queues may overlap. Tier 2 does not imply an unanswered question."
+            + (" · RESULTS VIEW" if self.results_only else "")
+            + ("\nHistorical reviews retained: old policy approvals are audit-only. Any new approval requires current-policy candidate validation." if self.session.historical_review else ""))
+
+    def workflow_label(self, rid):
+        return " / ".join(label for key, label in [("published", "Published"), ("approved", "Approved"),
+            ("clarification", "Clarification"), ("consistency", "Consistency unverified"),
+            ("rejected", "Rejected"), ("ready", "Eligible"), ("blocked", "Blocked")]
+            if rid in self.overview[key]) or "Awaiting local checks"
 
     def on_resize(self, event):
         self.set_class(event.size.width < 100, "narrow")
+        self.set_class(event.size.height < 32, "short")
 
     def filter_rows(self, search):
         table = self.query_one(DataTable)
         table.clear()
         visible = []
         for row in self.data["requirements"]:
+            if row["requirement_id"] not in self.overview[self.queue]:
+                continue
             if search.casefold() not in (row["requirement_id"] + " " + row["original_text"]).casefold():
                 continue
-            table.add_row(row["requirement_id"], row["tier"].split("_")[1], row["human_decision"], str(row["bdd_ready"]), key=row["requirement_id"])
+            table.add_row(row["requirement_id"], row["tier"].split("_")[1], self.workflow_label(row["requirement_id"]), key=row["requirement_id"])
             visible.append(row["requirement_id"])
         if self.rid in visible:
             table.move_cursor(row=visible.index(self.rid))
-        if self.rid is None and self.data["requirements"]:
-            self.rid = self.data["requirements"][0]["requirement_id"]
+        else:
+            self.rid = visible[0] if visible else None
+            if visible:
+                table.move_cursor(row=0)
+        self.visible_ids = visible
         self.show_requirement()
+
+    def on_select_changed(self, event):
+        if event.select.id == "review-queue" and hasattr(self, "overview"):
+            self.queue = event.value
+            self.filter_rows(self.query_one("#search", Input).value)
 
     def on_input_changed(self, event):
         if event.input.id == "search" and hasattr(self, "data"):
             self.filter_rows(event.value)
 
     def on_data_table_row_highlighted(self, event):
+        if str(event.row_key.value) not in getattr(self, "visible_ids", []):
+            return
         self.rid = str(event.row_key.value)
         self.show_requirement()
 
@@ -615,15 +707,24 @@ class SessionScreen(BackScreen):
 
     def show_requirement(self):
         if not self.rid:
+            self.query_one("#requirement-text", Static).update("No requirements in this queue match the search.")
+            self.query_one("#recommendation", Static).update("")
+            self.query_one("#review-guidance", Static).update("Choose another queue or clear the search.")
+            self.query_one("#continue-review", Button).disabled = True
             return
         row = self.row()
         record = self.state["requirements"][self.rid]
         findings = "\n".join(f"• {d['type']}: {d.get('evidence_span', '')} — {d['explanation']}" for d in row["defects"])
         questions = clarification_resolution(record, row["original_text"], [])["unresolved_questions"]
         selected = record["candidates"].get(record["selected_candidate_id"])
-        text = f"{self.rid} · {TIERS[row['tier']]}\n\nORIGINAL\n{row['original_text']}\n\nQUALITY FINDINGS\n{findings or 'No implemented rule matched; this does not establish correctness.'}\n\n"
+        tier_label = "Tier 2 (review required)" if row['tier'] == 'TIER_2_CLARIFY' else TIERS[row['tier']]
+        text = f"{self.rid} · {tier_label}\n\nORIGINAL\n{row['original_text']}\n\nQUALITY FINDINGS\n{findings or 'No implemented rule matched; this does not establish correctness.'}\n\n"
         text += f"GROUNDING: {row['grounding']['status']}\nWORKFLOW BLOCKERS\n"
         text += "\n".join(["Unresolved question: " + q for q in questions])
+        if len(self.data['requirements']) == 1:
+            text += "\nNo peer requirements (0 comparisons); no peer conflict detected."
+        if row['grounding']['status'] != 'supported':
+            text += "\nSource grounding is not established. Inspect retrieved evidence and validation diagnostics; this alone does not create a stakeholder question."
         if self.rid in self.blocked_consistency:
             text += "\nConsistency needs review; the conservative status is not proof of conflict."
         if record["escalation_active"]:
@@ -644,7 +745,8 @@ class SessionScreen(BackScreen):
         self.query_one("#continue-review", Button).disabled = self.busy or bool(self.session.pending)
         if (record["candidates"] and recommendation is None and not self.busy
                 and self.rid not in self.approved_ids | self.published_ids
-                and not self.results_only and not self.session.pending and self.manifest.get("rag_policy")):
+                and not self.results_only and not self.session.pending and self.manifest.get("rag_policy")
+                and (not self.app.auto_prepare or any((self.session.workspace / "sidecars").glob("local-preparation-start-*.json")))):
             self.call_later(self.check_recommendation)
 
     def next_review_action(self, rid):
@@ -664,7 +766,7 @@ class SessionScreen(BackScreen):
             return "Answer clarification", self.answer
         if record["clarification_requested"]:
             return "Add or revise the requested clarification", self.answer if record["questions"] else self.add_question
-        if rid in self.blocked_consistency:
+        if rid in self.human_consistency:
             return "Review unresolved consistency comparisons; uncertainty is not a confirmed contradiction", self.consistency
         recommendation = self.recommendations.get(rid)
         selected = record["candidates"].get(record["selected_candidate_id"])
@@ -676,22 +778,32 @@ class SessionScreen(BackScreen):
             return "Review the recommended candidate; select, edit or reject it explicitly", self.candidates
         if recommendation and any(c.get("needs_validation") for c in recommendation["blocked"]):
             return "Retry retained candidate validation explicitly; no inference is replayed automatically", self.retry_validation
+        if row['grounding']['status'] != 'supported':
+            return "Inspect source-grounding evidence and validation blockers; no clarification question is recorded", self.evidence
         if record["candidates"]:
             return "Review retained candidates and their blockers; retry validation explicitly if interrupted", self.candidates
         if recommendation:
-            return "No eligible alternative. Review the original or use Advanced for a manual rewrite", self.original
+            return "Verification incomplete. Inspect exact blockers; no eligible wording can be approved", self.evidence
         if record["answers"] or row["tier"] == "TIER_1_AUTO_REFINE":
             return "Generate and independently validate local candidates", (
                 self.generate_local_candidates if self.manifest.get("rag_policy") else self.offline_candidates)
         if row["defects"]:
-            return "Generate targeted clarification questions", self.offline_questions
-        return "Add a stakeholder clarification question; source support is not yet established", self.add_question
+            return "Check SRS evidence, then ask only necessary clarification questions", self.triage_questions
+        return "Check original wording and source support; a Tier 2 label alone creates no question", self.original
 
     def on_button_pressed(self, event):
-        if event.button.id not in {"continue-review", "next-requirement"} or self.busy:
+        actions = {"prepare-batch": self.prepare_batch, "eligible-review": self.eligible_review,
+                   "approve-batch": self.approve_batch, "final-results": self.final_results}
+        if self.busy:
+            return
+        if event.button.id in actions:
+            return actions[event.button.id]()
+        if event.button.id not in {"continue-review", "next-requirement"}:
             return
         if event.button.id == "next-requirement":
             return self.next_requirement()
+        if not self.rid:
+            return
         _, action = self.next_review_action(self.rid)
         if action:
             try:
@@ -706,7 +818,10 @@ class SessionScreen(BackScreen):
             return
         start = visible.index(self.rid) if self.rid in visible else -1
         order = [(start + offset) % len(visible) for offset in range(1, len(visible) + 1)]
-        target = next((i for i in order if visible[i] not in self.published_ids), order[0])
+        target = next((i for i in order if visible[i] not in self.published_ids), None)
+        if target is None and self.queue != "published":
+            return self.notify("No further actionable requirement in this queue.")
+        target = order[0] if target is None else target
         table.move_cursor(row=target)
         table.focus()
 
@@ -718,8 +833,135 @@ class SessionScreen(BackScreen):
             return
         def checked(result):
             self.recommendations[rid] = result
-            self.show_requirement()
+            self.refresh_overview()
+            self.filter_rows(self.query_one("#search", Input).value)
         self.perform(lambda s: s.review_recommendation(rid), checked)
+
+    def prepare_batch(self):
+        if self.results_only or self.session.pending or not self.manifest.get("rag_policy"):
+            return self.notify("Resume an authenticated local session without a pending publication first.")
+        def progress(index, total, rid):
+            self.app.call_from_thread(self.query_one("#operation-status", Static).update,
+                                      f"Local preparation {index}/{total}: {rid}. No selection, approval or publication.")
+        def prepared(result):
+            self.recommendations.update({item["requirement_id"]: item["recommendation"]
+                for item in result["requirements"] if "recommendation" in item})
+            self.refresh_overview()
+            self.filter_rows(self.query_one("#search", Input).value)
+            errors = [item["requirement_id"] + ": " + item["error"] for item in result["requirements"] if item["status"] == "error"]
+            self.query_one("#operation-status", Static).update(
+                f"Prepared {len(result['requirements'])} locally; {len(result['remaining'])} remaining. "
+                "Use Clarification, Conflicts, or Eligible review. Approval and publication require confirmation."
+                + ("\n" + "\n".join(errors) if errors else ""))
+        self.perform(lambda s: s.prepare_review_batch(progress=progress), prepared)
+
+    def eligible_review(self):
+        if self.results_only:
+            return self.notify("Resume to review and select candidate wording.")
+        def previews(session):
+            state = session.review_read()[3]
+            return {rid: session.review_recommendation(rid) for rid, record in state["requirements"].items()
+                    if record["candidates"] and rid not in self.published_ids | self.approved_ids}
+        def ready(previews):
+            self.recommendations.update(previews)
+            self.refresh_overview()
+            eligible = [(rid, previews[rid]["candidates"][0]) for rid in self.overview["ready"]
+                        if rid in previews and previews[rid]["candidates"]]
+            if not eligible:
+                return self.app.push_screen(Details("No currently eligible recommendations",
+                    "All current receipt, grounding, meaning and consistency gates remain in force. "
+                    "Use the clarification, consistency or blocked queue for the exact next action."))
+            def inspect(values):
+                if values:
+                    self.queue = "ready"
+                    self.query_one("#review-queue", Select).value = "ready"
+                    self.query_one("#search", Input).value = ""
+                    self.rid = values["requirement"]
+                    self.filter_rows("")
+                    self.candidates()
+            explanation = "Finish explicit candidate selections before approving; changing any draft selection invalidates earlier approval intents.\n\n"
+            explanation += "\n\n".join(recommendation_text(next(r["original_text"] for r in self.data["requirements"]
+                if r["requirement_id"] == rid), previews[rid]).plain for rid, _ in eligible)
+            self.app.push_screen(ReviewForm("Consolidated eligible recommendations", [{"id": "requirement", "label": "Inspect and select wording for",
+                "options": [(rid + ": " + c["text"], rid) for rid, c in eligible]}],
+                explanation=explanation, require_confirmation=False), inspect)
+        self.perform(previews, ready)
+
+    def approve_batch(self):
+        if self.results_only:
+            return self.notify("Resume to make decisions.")
+        def previews(session):
+            result = {}
+            for rid, record in session.review_read()[3]["requirements"].items():
+                if (rid not in self.published_ids | self.approved_ids | self.human_consistency
+                        and record["selected_candidate_id"] is not None):
+                    checked = session.approval_assessment(rid)
+                    if checked["approval_eligible"]:
+                        result[rid] = checked
+            return result
+        def reviewed(checks):
+            if not checks:
+                return self.app.push_screen(Details("No selected wording is ready for approval",
+                    "Use Eligible review to explicitly select verified candidates first. Blocked and already approved requirements are excluded."))
+            def confirm(values):
+                if values:
+                    selections = {rid: checks[rid]["candidate_id"] for rid in values["requirements"]}
+                    self.perform(lambda s: s.approve_review_batch(selections, values["reviewer"], True))
+            descriptions = []
+            for rid, checked in checks.items():
+                record = self.state["requirements"][rid]
+                descriptions.append(rid + "\nOriginal: " + next(r["original_text"] for r in self.data["requirements"] if r["requirement_id"] == rid)
+                    + "\nSelected: " + record["candidates"][checked["candidate_id"]]["text"] + "\n" + assessment_text(checked))
+            self.app.push_screen(ReviewForm("Approve only the selected, verified wording", [
+                {"id": "requirements", "label": "Explicitly choose requirements to approve (none preselected)",
+                 "multi_options": [(rid + ": " + self.state["requirements"][rid]["candidates"][c["candidate_id"]]["text"], rid) for rid, c in checks.items()]},
+                {"id": "reviewer", "label": "Reviewer identity"}],
+                explanation="\n\n".join(descriptions) + "\nPublication remains a separate confirmation."), confirm)
+        self.perform(previews, reviewed)
+
+    def final_results(self):
+        def result(session):
+            published = session.read()[0]["requirements"]
+            draft = session.review_read()[3]
+            approvals = {e["action"]["requirement_id"] for e in session.approval_intents() if e["active"]}
+            lines = ["Only authenticated published requirements are BDD-ready. Partial export preserves original wording for unresolved rows.",
+                     "Saved session: " + str(session.workspace)]
+            for row in published:
+                rid = row["requirement_id"]
+                record = draft["requirements"][rid]
+                selected = record["candidates"].get(record["selected_candidate_id"])
+                unresolved = clarification_resolution(record, row["original_text"], [])["unresolved_questions"]
+                if row["bdd_ready"]:
+                    status = "Published / BDD-ready"
+                elif rid in approvals:
+                    status = "Approved / publication still required"
+                elif selected and selected["status"] == "REJECTED" or record.get("human_decision") == "rejected":
+                    status = "Rejected / non-ready"
+                elif unresolved or record["clarification_requested"]:
+                    status = "Clarification pending / non-ready"
+                elif rid in self.human_consistency:
+                    status = "Consistency decision pending / non-ready"
+                else:
+                    status = "Verification incomplete / non-ready"
+                lines.append(rid + " · " + status + "\nExport wording: " + (row["final_text"] if row["bdd_ready"] else row["original_text"]))
+                if unresolved:
+                    lines.append("Unresolved questions: " + " | ".join(unresolved))
+                if not row["bdd_ready"]:
+                    lines.extend("Blocker: " + r["explanation"] for r in row.get("validation", {}).get("bdd_readiness", {}).get("reasons", []))
+                    if record["candidates"]:
+                        preview = session.review_recommendation(rid)
+                        lines.extend("Candidate blocker: " + item["reason"] for item in preview["blocked"])
+            return "\n\n".join(lines)
+        def show(text):
+            def navigate(values):
+                if values:
+                    (self.export if values["action"] == "export" else self.publish)()
+            options = [("Export DOCX, C2 JSON and reports (partial export supported)", "export")]
+            if not self.results_only:
+                options.append(("Review a separate publication confirmation", "publish"))
+            self.app.push_screen(ReviewForm("Final results and export", [{"id": "action", "label": "Next step", "options": options}],
+                explanation=text, require_confirmation=False), navigate)
+        self.perform(result, show)
 
     def generate_local_candidates(self, *, automatic=False, answer_message="", requirement_id=None):
         rid = requirement_id or self.rid
@@ -737,7 +979,8 @@ class SessionScreen(BackScreen):
         def generated(value):
             result, recommendation, needs_retry = value
             self.recommendations[rid] = recommendation
-            self.show_requirement()
+            self.refresh_overview()
+            self.filter_rows(self.query_one("#search", Input).value)
             message = "Existing validation needs explicit retry; no inference was replayed." if needs_retry else generation_text(result)
             self.query_one("#operation-status", Static).update(answer_message + "\n" + message.splitlines()[-1])
             if needs_retry or result and result["requirements"][0]["blocked"]:
@@ -786,6 +1029,8 @@ class SessionScreen(BackScreen):
         self.query_one("#actions", OptionList).disabled = value
         self.query_one("#continue-review", Button).disabled = value
         self.query_one("#next-requirement", Button).disabled = value
+        for button in self.query("#session-tools Button"):
+            button.disabled = value
         self.query_one("#operation-status", Static).update("Working · saved work retained" if value else "Saved · operation completed")
 
     def completed(self, session, result, callback):
@@ -857,6 +1102,27 @@ class SessionScreen(BackScreen):
                     "Grounding and consistency checks still apply."))
         self.perform(lambda s: s.generate_review_questions([rid]), generated)
 
+    def triage_questions(self):
+        rid = self.rid
+        def triaged(result):
+            if result.get("recommendation"):
+                self.recommendations[rid] = result["recommendation"]
+                self.refresh_overview()
+                self.filter_rows(self.query_one("#search", Input).value)
+            if result["source_fact_verified"]:
+                message = ("Verified SRS evidence was found, so no missing-fact question was invented. "
+                    "The current meaning-preservation gate still requires explicit human review of this wording change. "
+                    "Inspect the retained candidate and source; it is not eligible for approval."
+                    if result.get("meaning_review_required") else
+                    "An archived SRS fact supports a validated alternative. No human answer was invented. Review its checks; approval and publication remain separate.")
+            elif result.get("verification_incomplete"):
+                message = "SRS verification could not complete. No question or answer was invented. Use explicit validation retry; retained evidence and errors remain available."
+            else:
+                message = "\n\n".join(item["requirement_id"] + "\n" + "\n".join(item["questions"]) for item in result["questions"])
+                message = message or "No new rule-derived questions. Review retained evidence or add a focused stakeholder question manually."
+            self.app.push_screen(Details("SRS evidence and clarification", message))
+        self.perform(lambda s: s.triage_review_questions(rid), triaged)
+
     def add_question(self):
         rid = self.rid
         def saved(_):
@@ -886,9 +1152,14 @@ class SessionScreen(BackScreen):
         fields = [{"id": "question", "label": "Clarification question", "options": [(q["text"], q["question_id"]) for q in questions]},
                   {"id": "answer", "label": "Your stakeholder answer", "multiline": True},
                   {"id": "span", "label": "Source wording replaced (optional for whole-obligation answers)",
-                   "options": [(span, span) for span in spans], "optional": True},
+                   "options": [(span, span) for span in spans], "optional": True,
+                   "value": spans[0] if len(spans) == 1 else Select.NULL},
                   {"id": "reviewer", "label": "Reviewer identity"}]
         rid = self.rid
+        def validate(values):
+            from .validation_lifecycle import answer_type_error
+            question = record["questions"][values["question"]]
+            return answer_type_error(question, {"answer": values["answer"], "replaces_span": values["span"]}, original)
         def save(values):
             if values:
                 answer = {"question_id": values["question"], "answer": values["answer"]}
@@ -900,7 +1171,9 @@ class SessionScreen(BackScreen):
             explanation=f"{rid}: answers are stakeholder-provided facts, not automatically verified facts.\n"
                 "A short answer such as 'within 2 seconds' requires a replacement span such as 'quickly'. "
                 "A complete rewritten obligation (for example, 'The system shall ...') may be entered without a replacement span.\n"
-                "Review and explicitly confirm your answer. Refinement, independent revalidation and approval remain separate."), save)
+                "A unique replacement span is preselected for your review. Clear it for a complete rewritten obligation. "
+                "Review and explicitly confirm your answer. Refinement, independent revalidation and approval remain separate.",
+                validate=validate), save)
 
     def answer_saved(self, rid, question_id):
         record = self.state["requirements"][rid]
@@ -929,7 +1202,8 @@ class SessionScreen(BackScreen):
             result, recommendation = value
             if recommendation is not None:
                 self.recommendations[rid] = recommendation
-                self.show_requirement()
+                self.refresh_overview()
+                self.filter_rows(self.query_one("#search", Input).value)
             self.app.push_screen(Details("Candidate generation and independent validation", generation_text(result)))
         self.perform(generate, generated)
 
@@ -964,6 +1238,8 @@ class SessionScreen(BackScreen):
         self.app.push_screen(ConsistencyScreen(self, requirement_id=self.rid))
 
     def approve(self):
+        if self.rid in self.human_consistency:
+            return self.consistency()
         rid = self.rid
         record = self.state["requirements"][rid]
         selected = record["candidates"].get(record["selected_candidate_id"])
@@ -1194,24 +1470,42 @@ class ConsistencyScreen(BackScreen):
     def __init__(self, owner, *, requirement_id=None):
         super().__init__()
         self.owner = owner
-        self.pairs = owner.session.consistency_pairs(gate_policy=True)
+        from .consistency_review import review_focus
+        self.all_pairs = owner.session.consistency_pairs(gate_policy=True)
         if requirement_id is not None:
-            self.pairs = [p for p in self.pairs if requirement_id in p["requirement_ids"]]
+            self.all_pairs = [p for p in self.all_pairs if requirement_id in p["requirement_ids"]]
+        self.all_pairs.sort(key=lambda p: review_focus(p)[0])
+        self.pairs = [p for p in self.all_pairs if review_focus(p)[0] < 3]
 
     def compose(self) -> ComposeResult:
         yield Header()
         yield Label("Consistency comparisons · no automatic non-applicability", classes="title")
-        yield OptionList(*[Text(" / ".join(p["requirement_ids"]) + " · " + p["decision"]) for p in self.pairs], id="pairs")
-        yield Static("Select a pair to inspect both obligations, choose evidence and record a scoped decision.")
+        from .consistency_review import review_focus
+        yield Checkbox("Show all retained pairs, including unassessed coverage", id="all-pairs")
+        yield OptionList(*[Text(" / ".join(p["requirement_ids"]) + " · " + review_focus(p)[1]) for p in self.pairs], id="pairs")
+        yield Static(f"{len(self.pairs)} prioritised cases; {len(self.all_pairs)} retained comparisons. "
+                     "Unassessed pairs remain unverified and may block publication. "
+                     "Low relevance never proves non-applicability. Select a case to inspect both obligations and source evidence.")
         yield Footer()
 
     def on_mount(self):
         self.query_one(OptionList).focus()
 
+    def on_checkbox_changed(self, event):
+        if event.checkbox.id == "all-pairs":
+            from .consistency_review import review_focus
+            self.pairs = self.all_pairs if event.value else [p for p in self.all_pairs if review_focus(p)[0] < 3]
+            options = self.query_one("#pairs", OptionList)
+            options.clear_options().add_options([
+                Text(" / ".join(p["requirement_ids"]) + " · " + review_focus(p)[1]) for p in self.pairs])
+            if self.pairs:
+                options.highlighted = 0
+
     def on_option_list_option_selected(self, event):
         pair = self.pairs[event.option_index]
         evidence = [(ref + ": " + str(item.get("text", "Recorded human clarification")), ref) for ref, item in pair["evidence"].items()]
-        description = pair["current_deterministic"]["explanation"]
+        from .consistency_review import review_focus
+        description = review_focus(pair)[1] + "\n" + review_focus(pair)[2] + "\nDeterministic result: " + pair["current_deterministic"]["classification"]
         def save(values):
             if values:
                 self.app.pop_screen()
@@ -1235,10 +1529,11 @@ class C1App(App):
     TITLE = "C1 · Requirement Quality & Refinement"
     CSS_PATH = "tui.tcss"
 
-    def __init__(self, *, root=None, session=None, classifier=None, analyser_factory=None, groq_backend=None):
+    def __init__(self, *, root=None, session=None, classifier=None, analyser_factory=None, groq_backend=None, auto_prepare=False):
         super().__init__()
         self.root = Path(root) if root else Path.cwd() / ".c1-sessions"
         self.initial_session = session
+        self.auto_prepare = auto_prepare
         self.classifier, self.analyser_factory, self.groq_backend = classifier, analyser_factory, groq_backend
 
     def on_mount(self):
@@ -1246,5 +1541,5 @@ class C1App(App):
 
 
 def launch(*, root=None, session=None):
-    C1App(root=root, session=session).run()
+    C1App(root=root, session=session, auto_prepare=True).run()
     return 0

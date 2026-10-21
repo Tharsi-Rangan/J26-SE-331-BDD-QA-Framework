@@ -81,6 +81,8 @@ def test_clarification_routes_persist_and_reopen(review, tmp_path, origin, answe
             values = {"question": qid, "answer": answer, "reviewer": "synthetic-reviewer"}
             if span is not None:
                 values["span"] = span
+            else:
+                values["span"] = ""  # Explicitly clear the newly preselected unique span.
             await submit(app, pilot, values)
             assert app.screen is owner
             message = owner.query_one("#operation-status", Static).content

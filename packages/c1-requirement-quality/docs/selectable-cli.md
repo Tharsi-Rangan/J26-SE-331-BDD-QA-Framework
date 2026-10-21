@@ -5,6 +5,9 @@ verification, the existing workflow/journal, candidate receipts, validation and
 controlled publication remain authoritative. It adds no replacement database,
 requirement registry, classifier, tier algorithm or shared contract.
 
+The current guided review additions and verification limits are recorded in
+[the October 21 workflow checkpoint](research-aligned-workflow-20261021.md).
+
 ## Setup and launch
 
 Python 3.12 is required. In the repository root:

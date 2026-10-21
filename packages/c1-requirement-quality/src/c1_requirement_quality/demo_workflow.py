@@ -790,6 +790,19 @@ class DemoSession:
         action = copy.deepcopy(action)
         if action.get("requirement_id") not in state["requirements"]:
             raise ValueError("Unknown review requirement")
+        from c1_requirement_quality.validation_lifecycle import answer_type_error
+        from c1_requirement_quality.workflow_persistence import question_id
+        record = state["requirements"][action["requirement_id"]]
+        answers = action.get("clarification_answers", [])
+        if not isinstance(answers, list) or any(not isinstance(answer, dict) for answer in answers):
+            raise ValueError("Clarification answers must be a list of answer objects")
+        for answer in answers:
+            qid = answer.get("question_id") or question_id(action["requirement_id"], answer.get("question", ""))
+            question = record["questions"].get(qid)
+            if question:
+                error = answer_type_error(question, answer, record["original_assessment"]["original_text"])
+                if error:
+                    raise ValueError(error)
         if kind == "approval_intent":
             rid = action["requirement_id"]
             action.setdefault("selected_candidate_id", state["requirements"][rid]["selected_candidate_id"])
@@ -846,6 +859,37 @@ class DemoSession:
                 generated.append({"requirement_id": rid, "questions": questions,
                                   "source": "deterministic_quality_rules", "answers": []})
         return generated
+
+    def triage_review_questions(self, requirement_id):
+        """Try archived SRS facts first; never answer or close a human question."""
+        from c1_requirement_quality.rewrite_generator import DeterministicSubstitutionBackend
+        data, source, manifest, state = self.review_read()
+        row = next(r for r in data["requirements"] if r["requirement_id"] == requirement_id)
+        record = state["requirements"][requirement_id]
+        generated = None
+        if manifest.get("rag_policy") and not record["questions"] and not record["candidates"] and not record["escalation_active"]:
+            class SourceFirst(DeterministicSubstitutionBackend):
+                def generate(self, text, defects, chunks, answers, **kwargs):
+                    return super().generate(text, defects, [*chunks, {
+                        "chunk_id": "ARCHIVED-SRS-CONTEXT", "text": source, "source": "original_srs"}], answers, **kwargs)
+            generated = self.generate_review_candidates([requirement_id], backend=SourceFirst())
+            item = generated["requirements"][0]
+            supported = [c for c in item["ranked_candidates"] + item["diagnostic_suggestions"]
+                         if not c["quality_findings"] and c["validation"]["checks"]["grounding"] == "pass"]
+            grounded_but_unproven = [c for c in item["rejected_candidates"]
+                if c.get("evaluation", {}).get("grounding_check") == "pass"
+                and not c["evaluation"]["quality_findings"]]
+            if supported or grounded_but_unproven:
+                return {"questions": [], "source_fact_verified": True, "generation": generated,
+                        "meaning_review_required": bool(grounded_but_unproven) and not supported,
+                        "recommendation": self.review_recommendation(requirement_id)}
+            candidates = self.review_read()[3]["requirements"][requirement_id]["candidates"]
+            if any(self.candidate_validation_status(requirement_id, cid)["state"] != "COMPLETED"
+                   for cid in candidates):
+                return {"questions": [], "source_fact_verified": False, "verification_incomplete": True,
+                        "generation": generated, "recommendation": self.review_recommendation(requirement_id)}
+        questions = self.generate_review_questions([requirement_id])
+        return {"questions": questions, "source_fact_verified": False, "generation": generated}
 
     def generate_review_candidates(self, requirement_ids=None, *, backend=None):
         """Use existing offline generator and ranking after trusted receipt registration."""
@@ -921,6 +965,85 @@ class DemoSession:
         # review event after ranking or change the human-evidence anchor again.
         _write(self.workspace / "sidecars" / ("review-generation-" + uuid.uuid4().hex + ".json"), result)
         return result
+
+    def prepare_review_batch(self, requirement_ids=None, *, limit=100, progress=None):
+        """Bounded sequential local preparation. Never select, approve, publish or retry."""
+        if not 1 <= limit <= 100:
+            raise ValueError("Local preparation limit must be between 1 and 100")
+        data, _, manifest, _ = self.review_read()
+        if not manifest.get("rag_policy"):
+            raise ValueError("Automatic preparation requires authenticated RAG provenance")
+        known = {r["requirement_id"] for r in data["requirements"]}
+        if requirement_ids is not None and not set(requirement_ids) <= known:
+            raise ValueError("Unknown preparation requirement")
+        rows = [r for r in data["requirements"] if requirement_ids is None or r["requirement_id"] in requirement_ids]
+        published_ids = {r["requirement_id"] for r in self.read()[0]["requirements"] if r["bdd_ready"]}
+        approved_ids = {e["action"]["requirement_id"] for e in self.approval_intents() if e["active"]}
+        token = uuid.uuid4().hex
+        _write(self.workspace / "sidecars" / ("local-preparation-start-" + token + ".json"),
+               {"scope": "local_processing_only", "requirement_ids": [r["requirement_id"] for r in rows[:limit]]})
+        outcomes = []
+        for index, row in enumerate(rows[:limit], 1):
+            rid = row["requirement_id"]
+            if progress:
+                progress(index, min(limit, len(rows)), rid)
+            _, _, _, state = self.review_read()
+            record = state["requirements"][rid]
+            if rid in published_ids | approved_ids:
+                outcomes.append({"requirement_id": rid, "status": "published" if rid in published_ids else "approved"})
+                continue
+            if record["escalation_active"] or record["clarification_requested"] or clarification_resolution(record, row["original_text"], [])["unresolved_questions"]:
+                outcomes.append({"requirement_id": rid, "status": "human_review_required"})
+                continue
+            try:
+                if not record["candidates"]:
+                    if row["defects"] and not record["answers"]:
+                        self.triage_review_questions(rid)
+                    elif not row["defects"]:
+                        proposal = {"text": row["original_text"], "strategy": "preserve_original",
+                                    "source_evidence": {"source": "original_srs", "text": row["original_text"]}}
+                        self.review_action({"requirement_id": rid, "candidate_proposals": [proposal]}, "system:local-preparation", True)
+                        self.validate_candidate_evidence(rid, row["original_text"])
+                    else:
+                        self.generate_review_candidates([rid])
+                recommendation = self.review_recommendation(rid)
+                outcomes.append({"requirement_id": rid,
+                    "status": "eligible" if recommendation["recommended_candidate_id"] else "review_required",
+                    "recommendation": recommendation})
+            except (ValueError, OSError, RuntimeError) as error:
+                # The original failure and any retained proposal/receipt remain.
+                # Subsequent items still have to pass all normal integrity checks.
+                outcomes.append({"requirement_id": rid, "status": "error", "error": str(error)})
+        # All previews must share the final current draft, including any peer questions.
+        for outcome in outcomes:
+            if "recommendation" in outcome:
+                outcome["recommendation"] = self.review_recommendation(outcome["requirement_id"])
+                outcome["status"] = "eligible" if outcome["recommendation"]["recommended_candidate_id"] else "review_required"
+        result = {"requirements": outcomes, "remaining": [r["requirement_id"] for r in rows[limit:]],
+                  "approval_authorized": False, "publication_authorized": False}
+        _write(self.workspace / "sidecars" / ("local-preparation-done-" + token + ".json"), result)
+        return result
+
+    def approve_review_batch(self, selections, reviewer, confirmed):
+        """Explicit approval of already human-selected, currently eligible wording."""
+        if confirmed is not True or not isinstance(reviewer, str) or not reviewer.strip():
+            raise ValueError("Explicit reviewer and confirmation required")
+        if not isinstance(selections, dict) or not selections:
+            raise ValueError("Select the exact requirements and candidate IDs to approve")
+        state = self.review_read()[3]
+        from c1_requirement_quality.consistency_review import review_focus
+        undecided = {rid for p in self.consistency_pairs(gate_policy=True)
+                     if review_focus(p)[0] <= 1 and p["decision"] == "unresolved"
+                     for rid in p["requirement_ids"]}
+        for rid, cid in selections.items():
+            record = state["requirements"].get(rid)
+            if record is None or record["selected_candidate_id"] != cid:
+                raise ValueError("Batch approval must match the explicit current candidate selection")
+            if rid in undecided or not self.approval_assessment(rid)["approval_eligible"]:
+                raise ValueError("Batch includes an unresolved case or ineligible candidate")
+        for rid, cid in selections.items():
+            self.review_action({"requirement_id": rid, "selected_candidate_id": cid, "human_decision": "approved"}, reviewer, True)
+        return {"approved_requirement_ids": list(selections), "publication_authorized": False}
 
     def propose_review_clarifications(self, requirement_id, *, backend):
         """Existing proposal validator and journal; acceptance remains explicit."""

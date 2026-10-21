@@ -29,9 +29,9 @@ def verification_policy() -> dict[str, Any]:
     assets and retrieval top_k are separately checked by the existing loader.
     """
     configuration = {
-        "symbolic": "literal-identifiers-and-safe-numeric-negation-v4",
-        "applicability": "literal-identifiers-and-scoped-negation-v4",
-        "fact_extraction": "rule-based-no-spacy-v1",
+        "symbolic": "literal-identifiers-and-structural-source-v5",
+        "applicability": "literal-identifiers-and-structural-source-v5",
+        "fact_extraction": "rule-based-scoped-output-negation-v2",
         "placeholders": "incomplete-facts-never-supported-v1",
         "passage_aggregation": "error-contradiction-support-v1",
         "claim_aggregation": "every-claim-attributed-and-supported-v1",
@@ -47,13 +47,19 @@ def verification_policy() -> dict[str, Any]:
 
 
 def is_historical_policy(policy) -> bool:
-    """Recognize the audited pre-structural-check v2/v3 policies for display only."""
+    """Recognize audited previous verification policies for historical display only."""
     if not isinstance(policy, dict) or set(policy) != {"version", "configuration", "sha256"}:
         return False
     current = verification_policy()
     if not isinstance(current.get("configuration"), dict):
         return False
     expected = current["configuration"].copy()
+    expected.update(symbolic="literal-identifiers-and-safe-numeric-negation-v4",
+                    applicability="literal-identifiers-and-scoped-negation-v4",
+                    fact_extraction="rule-based-no-spacy-v1")
+    if policy == {"version": 1, "configuration": expected,
+                  "sha256": sha256(_canonical(expected))}:
+        return True  # Previous receipts are historical only, never fresh authority.
     expected.pop("quality", None)
     for retrieval in ("dense-srs-chunks-validated-scaled-cosine-v2",
                       "dense-srs-chunks-validated-scaled-cosine-full-precision-source-order-v3"):

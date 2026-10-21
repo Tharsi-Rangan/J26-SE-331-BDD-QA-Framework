@@ -48,6 +48,8 @@ async def submit(app, pilot, values, *, confirm=True):
         widget = form.query_one("#" + key)
         if isinstance(widget, TextArea):
             widget.load_text(value)
+        elif isinstance(widget, Select) and value == "":
+            widget.clear()
         else:
             widget.value = value
     if confirm and form.query("#confirmed"):
@@ -380,6 +382,8 @@ def test_selectable_consistency_evidence_is_saved_only_with_confirmation(context
         async with app.run_test(size=(120, 46)) as pilot:
             owner = app.screen
             await choose(pilot, owner, 6)
+            app.screen.query_one("#all-pairs", Checkbox).value = True
+            await pilot.pause()
             await pilot.press("enter")
             await pilot.pause()
             values = {"decision": "not_applicable", "scope": "Entire synthetic pair",
