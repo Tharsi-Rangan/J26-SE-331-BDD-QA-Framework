@@ -8,6 +8,7 @@ import json
 import gc
 
 from c1_requirement_quality.rag.fact_extractor import Fact, extract_facts
+from c1_requirement_quality.rag.embedding_validation import EmbeddingValidationError
 from c1_requirement_quality.rag.retriever import DenseRetriever
 from c1_requirement_quality.rag.model_loading import RAGModelLoadError
 from c1_requirement_quality.rag.verifier import (
@@ -32,15 +33,9 @@ class RAGGroundingAnalyser:
 
     def release(self) -> int:
         """Release finished CPU inference resources; allocator recovery is not guaranteed."""
-        from c1_requirement_quality.rag.retriever import SentenceTransformersEmbedder
-        embedder = self.retriever._embedder
-        if isinstance(embedder, SentenceTransformersEmbedder):
-            embedder._model = None
-        self.retriever._embedder = None
-        self.retriever._indexed_chunks = None
+        self.retriever.release()
         if isinstance(self.verifier.nli, LocalNLI):
             self.verifier.nli._pipeline = None
-        del embedder
         return gc.collect()
 
     def model_provenance(self) -> dict[str, Any]:
@@ -120,6 +115,14 @@ class RAGGroundingAnalyser:
                         component=err.component,
                         model_name=err.model_name,
                     )
+                except EmbeddingValidationError as err:
+                    candidates = []
+                    result = VerificationResult(
+                        VerificationOutcome.ERROR,
+                        method="embedding",
+                        diagnostic=f"Embedding validation failed: {err}",
+                        component="embedding",
+                    )
                 except (ImportError, OSError, RuntimeError, ValueError) as err:
                     candidates = []
                     result = VerificationResult(
@@ -128,6 +131,10 @@ class RAGGroundingAnalyser:
                         diagnostic=f"Evidence retrieval failed: {type(err).__name__}: {err}",
                         component="retrieval",
                     )
+            if result.outcome is VerificationOutcome.ERROR and result.component == "embedding":
+                # Release outside the exception handler, after its traceback
+                # stops retaining local model references.
+                self.release()
             result_by_fact.append(result.outcome)
             if result.diagnostic:
                 errors.append(result.diagnostic) if result.outcome is VerificationOutcome.ERROR else None
@@ -174,4 +181,8 @@ class RAGGroundingAnalyser:
 
 def analyse_rag_grounding(requirement_text: str, srs_text: str, **kwargs: Any) -> dict[str, object]:
     """Convenience one-shot RAG analysis API."""
-    return RAGGroundingAnalyser(srs_text, **kwargs).analyse(requirement_text)
+    analyser = RAGGroundingAnalyser(srs_text, **kwargs)
+    try:
+        return analyser.analyse(requirement_text)
+    finally:
+        analyser.release()

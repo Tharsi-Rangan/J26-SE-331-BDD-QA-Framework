@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any, Sequence
 
+from c1_requirement_quality.rag.embedding_validation import (
+    EmbeddingValidationError, validate_embeddings, validate_vector,
+)
 from c1_requirement_quality.rag.indexer import SRSChunk, SRSIndexer
 from c1_requirement_quality.rag.model_loading import RAGModelLoadError
 from c1_requirement_quality.model_paths import get_minilm_cache_dir
@@ -40,16 +44,26 @@ class RetrievalResult:
 
 
 def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
-    """Compute cosine similarity between two equal-length numeric vectors."""
-    if len(vec_a) != len(vec_b):
-        raise ValueError("Vector dimensions must match")
-    dot = sum(a * b for a, b in zip(vec_a, vec_b))
-    norm_a = sum(a * a for a in vec_a) ** 0.5
-    norm_b = sum(b * b for b in vec_b) ** 0.5
-    if norm_a == 0.0 or norm_b == 0.0:
-        return 0.0
-    similarity = dot / (norm_a * norm_b)
-    return max(0.0, min(1.0, float(similarity)))
+    """Compute the existing [0, 1] cosine score without overflow/underflow.
+
+    Scale each valid vector by its largest magnitude before taking products.
+    This preserves direction even for subnormal or near-float-limit inputs.
+    Check arithmetic before clamping: a NaN must never become a score of 1.
+    """
+    a = validate_vector(vec_a, context="Cosine first vector")
+    b = validate_vector(vec_b, context="Cosine second vector", dimensions=len(a))
+    scale_a, scale_b = max(map(abs, a)), max(map(abs, b))
+    a = tuple(value / scale_a for value in a)
+    b = tuple(value / scale_b for value in b)
+    dot = math.fsum(x * y for x, y in zip(a, b, strict=True))
+    norm_a = math.sqrt(math.fsum(x * x for x in a))
+    norm_b = math.sqrt(math.fsum(y * y for y in b))
+    if not all(math.isfinite(value) for value in (dot, norm_a, norm_b)):
+        raise EmbeddingValidationError("Cosine calculation produced a non-finite dot product or norm")
+    similarity = (dot / norm_a) / norm_b
+    if not math.isfinite(similarity):
+        raise EmbeddingValidationError("Cosine calculation produced a non-finite similarity")
+    return max(0.0, min(1.0, similarity))
 
 
 # Backward-compatibility alias
@@ -92,7 +106,16 @@ class SentenceTransformersEmbedder:
             return []
         model = self._load_model()
         embeddings = model.encode(texts, convert_to_numpy=True, batch_size=batch_size)
-        return [list(map(float, vec)) for vec in embeddings]
+        # The built-in model returns a NumPy array; preserve raw coordinate
+        # types until validation so bool/string output cannot be laundered.
+        if callable(getattr(embeddings, "tolist", None)):
+            embeddings = embeddings.tolist()
+        try:
+            return [list(vector) for vector in validate_embeddings(
+                embeddings, count=len(texts), context="Model output")]
+        except EmbeddingValidationError:
+            self._model = None
+            raise
 
     def encode_with_diagnostics(self, texts: list[str], *, batch_size: int = 8) -> dict[str, Any]:
         """Encode bounded batches and report tokenizer truncation when measurable.
@@ -146,6 +169,14 @@ class DenseRetriever:
         self.model_name = model_name
         self._embedder = embedder
         self._indexed_chunks: list[SRSChunk] | None = None
+        self._embedding_error: str | None = None
+
+    def release(self) -> None:
+        """Drop built-in model and vectors, retaining any terminal validation error."""
+        if isinstance(self._embedder, SentenceTransformersEmbedder):
+            self._embedder._model = None
+        self._embedder = None
+        self._indexed_chunks = None
 
     @property
     def loaded_model_name(self) -> str | None:
@@ -179,7 +210,8 @@ class DenseRetriever:
 
         embedder = self._get_embedder()
         texts = [chunk.text for chunk in self.chunks]
-        embeddings = embedder.encode(texts)
+        embeddings = validate_embeddings(
+            embedder.encode(texts), count=len(texts), context="Document")
 
         indexed: list[SRSChunk] = []
         for chunk, emb in zip(self.chunks, embeddings, strict=True):
@@ -190,7 +222,7 @@ class DenseRetriever:
                     section=chunk.section,
                     start_line=chunk.start_line,
                     end_line=chunk.end_line,
-                    embedding=tuple(float(v) for v in emb),
+                    embedding=emb,
                 )
             )
         self._indexed_chunks = indexed
@@ -201,21 +233,36 @@ class DenseRetriever:
             raise TypeError("query must be a string")
         if not isinstance(top_k, int) or top_k <= 0:
             raise ValueError("top_k must be a positive integer")
+        if self._embedding_error is not None:
+            raise EmbeddingValidationError(self._embedding_error)
 
         cleaned_query = query.strip()
         if not cleaned_query or not self.chunks:
             return []
 
+        try:
+            return self._retrieve_validated(cleaned_query, top_k)
+        except EmbeddingValidationError as error:
+            # Never reuse a partial index or retry a failed embedding session.
+            # Keep only the safe message, not a traceback holding model objects.
+            self._embedding_error = str(error)
+            self.release()
+            raise
+
+    def _retrieve_validated(self, cleaned_query: str, top_k: int) -> list[RetrievalResult]:
         self._ensure_indexed()
         assert self._indexed_chunks is not None
 
         embedder = self._get_embedder()
-        query_embedding = embedder.encode([cleaned_query])[0]
+        query_embedding = validate_embeddings(
+            embedder.encode([cleaned_query]), count=1, context="Query",
+            dimensions=len(self._indexed_chunks[0].embedding),
+        )[0]
 
         results: list[RetrievalResult] = []
         for chunk in self._indexed_chunks:
             if chunk.embedding is None:
-                continue
+                raise EmbeddingValidationError("Document index contains a missing embedding")
             sim = _cosine_similarity(query_embedding, chunk.embedding)
             results.append(
                 RetrievalResult(

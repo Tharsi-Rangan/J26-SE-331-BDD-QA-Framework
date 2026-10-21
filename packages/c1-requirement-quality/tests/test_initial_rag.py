@@ -35,7 +35,13 @@ def app(tmp_path, monkeypatch):
     control = {"label": "entailment", "calls": [], "preflight_error": None}
 
     class Embedder:
+        calls = 0
+
         def encode(self, texts):
+            self.calls += 1
+            phase = "document" if self.calls == 1 else "query"
+            if phase + "_embeddings" in control:
+                return control[phase + "_embeddings"]
             return [[1.0, float(len(text))] for text in texts]
 
     class NLI:
@@ -51,6 +57,9 @@ def app(tmp_path, monkeypatch):
             if control.get("constructor_error"):
                 raise RuntimeError("RAG index initialization failed")
             super().__init__(text, embedder=Embedder(), verifier=FactVerifier(NLI()), use_spacy=False)
+            control.setdefault("instances", []).append(self)
+            if control.get("dense"):
+                return
             # Isolate applicable NLI evidence from exact self-matches for these
             # outcome-mapping tests; both passages exist in the fixture source.
             self.retriever.retrieve = lambda query, *a: [RetrievalResult(
@@ -137,6 +146,41 @@ def test_rag_failure_is_incomplete_and_does_not_publish(app, failure):
     assert not any(m.startswith("[COMPLETED] RAG grounding") for m in messages)
     with pytest.raises(ValueError, match="no inference replayed"):
         DemoSession(workspace)
+
+
+@pytest.mark.parametrize("phase,response", [
+    ("document", [[float("nan"), 1.0]] * 3),
+    ("document", [[float("inf"), 1.0]] * 3),
+    ("document", [[1.0, 0.0]]),
+    ("query", []),
+    ("query", [[1.0, 0.0]] * 2),
+    ("query", [[float("-inf"), 1.0]]),
+    ("query", [[False, 1.0]]),
+    ("query", [[0.0, 0.0]]),
+    ("query", [[1.0]]),
+])
+def test_mandatory_embedding_failure_never_publishes_or_changes_existing_state(app, tmp_path, phase, response):
+    ui, source, control, messages = app
+    registry = tmp_path / "existing-registry.json"
+    cli.run(source, tmp_path / "existing", "RUN-20261018-120002-abcd", registry_path=registry)
+    protected = [source, registry] + [p for p in (tmp_path / "existing").rglob("*") if p.is_file()]
+    before = {p: p.read_bytes() for p in protected}
+    control.update(dense=True, **{phase + "_embeddings": response})
+    with pytest.raises(RuntimeError, match="Mandatory RAG grounding incomplete"):
+        cli.run(source, tmp_path / "invalid", "RUN-20261018-120003-abcd", registry_path=registry,
+                grounding_mode="rag", mandatory_rag=True)
+    assert not (tmp_path / "invalid/c1").exists()
+    assert {p: p.read_bytes() for p in protected} == before
+    assert all(i.retriever._embedder is None and i.retriever._indexed_chunks is None
+               for i in control["instances"])
+    with pytest.raises(ValueError, match="Mandatory RAG grounding incomplete"):
+        ui.create(source)
+    workspace = next(ui.root.glob("session-*"))
+    assert not (workspace / "initial/c1/validated_requirements.json").exists()
+    assert not (workspace / "registry.json").exists()
+    assert json.loads((workspace / "rag_failure.json").read_text())["status"] == "incomplete"
+    assert not any(m.startswith("[COMPLETED] RAG grounding") for m in messages)
+    assert {p: p.read_bytes() for p in protected} == before
 
 
 def test_saved_diagnostics_tampering_is_rejected(app):

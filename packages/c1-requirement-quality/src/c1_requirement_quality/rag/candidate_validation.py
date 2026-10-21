@@ -38,7 +38,7 @@ def verification_policy() -> dict[str, Any]:
         "nli": {"score": "finite-real-required-v1", "truncation": True,
                 "label_mapping": "contradiction-entailment-neutral-v1",
                 "confidence_threshold": None},
-        "retrieval": "dense-srs-chunks-v1",
+        "retrieval": "dense-srs-chunks-validated-scaled-cosine-v2",
     }
     return {"version": 1, "configuration": configuration,
             "sha256": sha256(_canonical(configuration))}

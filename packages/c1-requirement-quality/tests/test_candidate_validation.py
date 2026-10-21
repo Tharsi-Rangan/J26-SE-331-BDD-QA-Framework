@@ -34,7 +34,13 @@ def context(tmp_path, monkeypatch):
                        "local_files_only": True}}}
 
     class Embedder:
+        calls = 0
+
         def encode(self, texts):
+            self.calls += 1
+            phase = "document" if self.calls == 1 else "query"
+            if phase + "_embeddings" in control:
+                return control[phase + "_embeddings"]
             return [[1.0, 0.0] for _ in texts]
 
     class NLI:
@@ -197,6 +203,7 @@ def test_prior_label_policy_receipt_requires_revalidation_without_rewriting(cont
 @pytest.mark.parametrize("field,previous", [
     ("symbolic", "obligation-and-numeric-interval-source-labels-v3"),
     ("applicability", "explicit-obligation-source-labels-v3"),
+    ("retrieval", "dense-srs-chunks-v1"),
 ])
 def test_pre_safety_receipt_requires_revalidation_without_inference_or_rewriting(context, monkeypatch, field, previous):
     current = service.verification_policy
@@ -268,6 +275,55 @@ def test_real_dense_retrieval_with_injected_vectors_stays_offline(context):
     record = load(context, publish(context))
     assert record["grounding"]["diagnostics"][0]["retrieved_evidence"]
     assert all(i.released for i in context[4]["instances"])
+
+
+@pytest.mark.parametrize("phase,response", [
+    ("document", [[float("nan"), 1.0]] * 4),
+    ("document", [[float("inf"), 1.0]] * 4),
+    ("document", [[1.0, 0.0]]),
+    ("query", []),
+    ("query", [[1.0, 0.0]] * 2),
+    ("query", [[True, 1.0]]),
+    ("query", [[0.0, 0.0]]),
+    ("query", [[1.0]]),
+    ("query", [[float("-inf"), 1.0]]),
+])
+def test_invalid_embeddings_publish_only_incomplete_evidence_and_preserve_snapshots(context, phase, response):
+    from c1_requirement_quality.source_integrity import _verify_snapshot
+    from c1_requirement_quality.refinement import _evaluate_candidate, can_mark_bdd_ready
+
+    artifact, source, rid, out, control, factory = context
+    # Retain an already published receipt and all authenticated parent files.
+    receipt = publish(context)
+    protected = [source, out, artifact.parent.parent.parent / "registry.json"]
+    protected += [p for p in artifact.parent.rglob("*") if p.is_file()]
+    before = {p: p.read_bytes() for p in protected}
+    control.update(dense=True, **{phase + "_embeddings": response})
+    invalid_out = out.with_name("invalid-embeddings.json")
+    invalid_context = (artifact, source, rid, invalid_out, control, factory)
+    digest = publish(invalid_context)
+    record = load(invalid_context, digest)
+    assert record["verdict"] == "ERROR" and record["completion_status"] == "incomplete"
+    assert record["grounding"]["status"] == "unsupported"
+    assert record["grounding"]["errors"] and record["grounding"]["evidence"] == []
+    assert all(d["outcome"] == "ERROR" and d["component"] == "embedding"
+               for d in record["grounding"]["diagnostics"])
+    gc = service.CandidateGroundingContext(artifact, source,
+        {service.stable_candidate_id(rid, record["candidate_text"]): (invalid_out, digest)},
+        analyser_factory=factory)
+    text, _, _, state = _verify_snapshot(artifact, source)
+    result = _evaluate_candidate(record["candidate_text"], text, record["candidate_text"],
+        state["requirements"][rid], grounding_context=gc, requirement_id=rid, require_rag=True)
+    assert not result["candidate_eligible"] and result["grounding_check"] == "fail"
+    assert result["grounding"]["verdict"] == "ERROR"
+    # Even explicit approval and otherwise passing checks cannot open C2.
+    assert not can_mark_bdd_ready("passed", {"quality": "pass", "consistency": "pass",
+        "bdd_readiness": "pass", "grounding": result["grounding_check"]}, "approved")
+    assert all(i.released for i in control["instances"])
+    assert all(i.retriever._indexed_chunks is None and i.retriever._embedder is None
+               for i in control["instances"])
+    assert service.sha256(out.read_bytes()) == receipt
+    assert {p: p.read_bytes() for p in protected} == before
 
 
 def test_existing_output_not_overwritten_and_refinement_still_blocked(context):

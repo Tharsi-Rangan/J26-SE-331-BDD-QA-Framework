@@ -32,7 +32,8 @@ class FakeEmbedder:
 def test_cosine_similarity_basic_and_edge_cases():
     assert _cosine_similarity([1.0, 0.0], [1.0, 0.0]) == 1.0
     assert _cosine_similarity([1.0, 0.0], [0.0, 1.0]) == 0.0
-    assert _cosine_similarity([0.0, 0.0], [1.0, 1.0]) == 0.0
+    with pytest.raises(ValueError, match="nonzero norm"):
+        _cosine_similarity([0.0, 0.0], [1.0, 1.0])
 
     with pytest.raises(ValueError, match="Vector dimensions must match"):
         _cosine_similarity([1.0], [1.0, 2.0])
