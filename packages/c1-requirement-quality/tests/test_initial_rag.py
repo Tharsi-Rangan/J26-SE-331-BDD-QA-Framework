@@ -270,14 +270,14 @@ def test_rag_release_precedes_ml_and_does_not_bypass_memory_guard(app, monkeypat
     monkeypatch.setattr(RAGGroundingAnalyser, "release", release)
     monkeypatch.setattr(Classifier, "classify", classify)
     monkeypatch.setattr(ml_diagnostics, "available_memory_bytes",
-        lambda: (2 if not recovered and "release" in events else 4) * 1024**3)
+        lambda: ((2 if recovered else 1) if "release" in events else 4) * 1024**3)
     if recovered:
         session = ui.create(source)
         metadata = json.loads((session.current.parent / "internal/rag_provenance.json").read_text())
-        assert metadata["memory"]["after_release_bytes"] == 4 * 1024**3
+        assert metadata["memory"]["after_release_bytes"] == 2 * 1024**3
         assert events == ["release", "ml", "ml"]
     else:
-        with pytest.raises(ValueError, match="at least 3 GiB required"):
+        with pytest.raises(ValueError, match="at least 2 GiB required"):
             ui.create(source)
         assert events == ["release"]
         workspace = next(ui.root.glob("session-*"))

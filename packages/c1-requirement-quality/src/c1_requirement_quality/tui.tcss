@@ -23,6 +23,8 @@ Button { margin: 0 1; }
 #actions { height: 12; border-top: solid $primary; }
 #operation-status, #analysis-result { height: auto; padding: 1 2; color: $warning; }
 #stages { height: auto; padding: 1 2; }
+#analysis-details { height: 1fr; }
+#analysis-current { height: auto; padding: 1 2; text-style: bold; }
 #preview-text { padding: 1 2; }
 #form-error { color: $error; height: auto; }
 .narrow #review-layout { layout: vertical; }

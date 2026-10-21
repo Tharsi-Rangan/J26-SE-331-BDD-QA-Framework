@@ -1209,8 +1209,8 @@ def test_failure_menu_pause_retains_incomplete_ml(app, tmp_path, monkeypatch, st
     ui, messages = app
     source = tmp_path / "source.md"
     source.write_text("# Requirements\n1. The system shall store logs.\n")
-    def low_memory():
-        raise RuntimeError("Insufficient available RAM; at least 3 GiB required")
+    def low_memory(**kwargs):
+        raise RuntimeError("Insufficient available RAM; at least 2 GiB required")
     monkeypatch.setattr(ml_diagnostics, "_require_memory", low_memory)
     monkeypatch.setattr(ml_diagnostics.DistilBertDefectClassifier, "classify",
         lambda *a, **k: pytest.fail("Low memory must prevent inference"))
@@ -1224,7 +1224,7 @@ def test_failure_menu_pause_retains_incomplete_ml(app, tmp_path, monkeypatch, st
     assert ui.run() == 0
     workspace = next(ui.root.glob("session-*"))
     failure = json.loads((workspace / "ml_failure.json").read_text())
-    assert failure["status"] == "incomplete" and "3 GiB" in failure["error"]
+    assert failure["status"] == "incomplete" and "2 GiB" in failure["error"]
     assert not (workspace / "sidecars/initial-defect-predictions.json").exists()
     assert not (workspace / "ml_analysis.json").exists()
     artifact = json.loads((workspace / "initial/c1/validated_requirements.json").read_text())

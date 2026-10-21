@@ -128,9 +128,13 @@ units so same-obligation retention bounds can use existing numeric verification.
 After initial RAG, owned CPU model references and indexed embeddings are released
 and cyclic objects collected before DistilBERT. The sealed RAG provenance includes
 available-memory observations before RAG, after inference and after release.
-This does not guarantee allocator/OS memory recovery. The existing 3 GiB guard
-still controls whether the mandatory DistilBERT stage may run; insufficient memory
-continues to leave the analysis incomplete. Resume does not reload released models.
+This does not guarantee allocator/OS memory recovery. A 2 GiB available-RAM guard
+controls whether the mandatory DistilBERT stage may run and is checked before each
+requirement; insufficient memory continues to leave the analysis incomplete.
+Resume does not reload released models.
+The local measurement and its limits are recorded in
+[the memory validation report](ml-memory-validation-20261021.md). RAG and candidate
+validation retain their 3 GiB guard.
 
 New numbered-wizard imports now select the existing RAG grounding service before
 tier classification. One document index is reused for all requirements. Existing

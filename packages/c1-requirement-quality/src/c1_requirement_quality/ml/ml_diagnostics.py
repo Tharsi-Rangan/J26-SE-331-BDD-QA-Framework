@@ -15,7 +15,10 @@ from c1_requirement_quality.ml.ml_defect_classifier import (
     DistilBertDefectClassifier,
 )
 
-MIN_AVAILABLE_BYTES = 3 * 1024 ** 3
+# Batch-one, 128-token DistilBERT smoke measurements are recorded in
+# docs/ml-memory-validation-20261021.md. RAG callers retain their existing floor.
+MIN_AVAILABLE_BYTES = 2 * 1024 ** 3
+RAG_MIN_AVAILABLE_BYTES = 3 * 1024 ** 3
 
 
 def available_memory_bytes() -> int:
@@ -40,10 +43,10 @@ def available_memory_bytes() -> int:
     raise RuntimeError("Available RAM measurement unsupported; model loading refused")
 
 
-def _require_memory() -> int:
+def _require_memory(*, minimum_bytes: int = RAG_MIN_AVAILABLE_BYTES) -> int:
     available = available_memory_bytes()
-    if available < MIN_AVAILABLE_BYTES:
-        raise RuntimeError(f"Insufficient available RAM ({available / 1024 ** 3:.2f} GiB); at least 3 GiB required. No diagnostic published.")
+    if available < minimum_bytes:
+        raise RuntimeError(f"Insufficient available RAM ({available / 1024 ** 3:.2f} GiB); at least {minimum_bytes / 1024 ** 3:g} GiB required. No diagnostic published.")
     return available
 
 
@@ -65,14 +68,14 @@ def defect_diagnostics_run(input_path: Path, out: Path, *, model_dir: Path | Non
     classifier = classifier if classifier is not None else DistilBertDefectClassifier(model_dir=model_dir or DEFAULT_MODEL_DIR,
         threshold=threshold, semantic_labels=EXPERIMENT2_LABELS,
         mapping_provenance=EXPERIMENT2_PROVENANCE)
-    available = _require_memory()
+    available = _require_memory(minimum_bytes=MIN_AVAILABLE_BYTES)
     checkpoint = classifier.validate_checkpoint()
     if checkpoint["mapping_status"] != "VERIFIED":
         raise ValueError("Verified Experiment 2 checkpoint required for named diagnostics")
     results = []
     try:
         for row in rows:
-            _require_memory()
+            _require_memory(minimum_bytes=MIN_AVAILABLE_BYTES)
             result = classifier.classify(row["original_text"], requirement_id=row["requirement_id"]).to_dict()
             if (result["mapping_status"] != "VERIFIED"
                     or result["checkpoint_sha256"] != checkpoint["checkpoint_sha256"]

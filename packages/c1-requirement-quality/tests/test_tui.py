@@ -61,6 +61,45 @@ async def submit(app, pilot, values, *, confirm=True):
     await pilot.pause()
 
 
+@pytest.mark.parametrize("action", ["cancel-click", "cancel-enter", "escape", "submit", "details-cancel"])
+def test_review_form_dismissal_returns_result_once(tmp_path, action):
+    results = []
+    async def journey():
+        app = C1App(root=tmp_path / "sessions")
+        async with app.run_test(size=(120, 42)) as pilot:
+            owner = app.screen
+            form = ReviewForm("Synthetic review", [{"id": "reviewer", "label": "Reviewer"}],
+                              details="Synthetic validation details")
+            await app.push_screen(form, results.append)
+            await pilot.pause()
+            await pilot.wait_for_scheduled_animations()
+            assert not form.query_one("#confirmed", Checkbox).value
+            if action == "details-cancel":
+                assert await pilot.click("#technical")
+                await pilot.pause()
+                assert isinstance(app.screen, Details)
+                assert results == []
+                assert await pilot.click("#close")
+                await pilot.pause()
+                assert app.screen is form and results == []
+            if action == "submit":
+                await submit(app, pilot, {"reviewer": "synthetic-reviewer"})
+            elif action == "escape":
+                await pilot.press("escape")
+            elif action == "cancel-enter":
+                form.query_one("#cancel").focus()
+                await pilot.press("enter")
+            else:
+                assert await pilot.click("#cancel")
+            await pilot.pause()
+            await pilot.wait_for_scheduled_animations()
+            assert app.screen is owner
+            assert results == ([{"reviewer": "synthetic-reviewer"}] if action == "submit" else [None])
+        assert len(results) == 1
+        assert not app.root.exists()
+    run_journey(journey())
+
+
 def test_keyboard_dashboard_help_import_and_cancel(tmp_path):
     async def journey():
         app = C1App(root=tmp_path / "sessions")
@@ -151,6 +190,78 @@ def test_cloud_consent_cancel_never_calls_provider(review, tmp_path):
             await pilot.press("escape")
             await app.workers.wait_for_complete()
             assert isinstance(app.screen, SessionScreen)
+    run_journey(journey())
+
+
+@pytest.mark.parametrize("size", [(120, 42), (40, 18)])
+@pytest.mark.parametrize("outcome", ["completed", "failed"])
+def test_analysis_stage_display_and_review_gate(tmp_path, monkeypatch, size, outcome):
+    from types import SimpleNamespace
+    from textual.containers import VerticalScroll
+    from textual.widgets import Button, ProgressBar
+    from c1_requirement_quality.tui import AnalysisScreen
+    from c1_requirement_quality.wizard import STAGES
+
+    # Drive the existing UI callbacks without running models or creating a session.
+    monkeypatch.setattr(AnalysisScreen, "analyse", lambda self: None)
+    async def journey():
+        app = C1App(root=tmp_path / "sessions")
+        async with app.run_test(size=size) as pilot:
+            screen = AnalysisScreen(tmp_path / "synthetic.md")
+            await app.push_screen(screen)
+            await pilot.pause()
+            stages = screen.query_one("#stages", Static)
+            current = screen.query_one("#analysis-current", Static)
+            progress = screen.query_one(ProgressBar)
+            button = screen.query_one("#open-review", Button)
+            assert stages.content.plain.splitlines() == ["[ ] " + label for label in STAGES.values()]
+            assert stages.content.plain.isascii()
+            assert progress.progress == 0 and progress.percentage == 0
+            assert progress.show_percentage and button.disabled
+
+            screen.stage("read", "running", "")
+            assert current.content == STAGES["read"]
+            screen.stage("read", "completed", "Source bytes archived")
+            screen.stage("extract", "completed", "3 requirements identified")
+            assert current.content == "3 requirements identified"
+            screen.stage("quality", "completed", "Rule-based checks")
+            detail = "Deterministic grounding and consistency"
+            screen.stage("grounding", "running", detail)
+            assert current.content == detail
+            assert "[OK] " + STAGES["quality"] in stages.content.plain
+            assert "[>] " + STAGES["grounding"] in stages.content.plain
+            assert "[ ] " + STAGES["ml"] in stages.content.plain
+            assert stages.content.get_style_at_offset(app.console, stages.content.plain.index("[>]")).reverse
+            assert progress.progress == 3 and progress.percentage == pytest.approx(3 / 7)
+            assert screen.busy and button.disabled
+            await pilot.press("escape")
+            assert app.screen is screen  # A running analysis still protects navigation.
+            assert current.region.bottom <= screen.query_one("#analysis-details").region.y
+            assert current.region.right <= size[0]
+
+            workspace = tmp_path / "synthetic-session"
+            if outcome == "failed":
+                screen.stage("grounding", "failed", "Synthetic offline error")
+                screen.failed(workspace, "Synthetic offline error")
+                assert "[X] " + STAGES["grounding"] in stages.content.plain
+                assert "[ ] " + STAGES["ml"] in stages.content.plain
+                result = screen.query_one("#analysis-result", Static).content
+                assert "Existing data preserved" in result and "Synthetic offline error" in result
+                assert str(workspace) in result and button.disabled
+                assert progress.progress == 3
+            else:
+                for key in ("grounding", "tier", "ml", "review"):
+                    screen.stage(key, "completed", STAGES[key])
+                assert progress.percentage == 1 and button.disabled
+                screen.ready(SimpleNamespace(workspace=workspace))
+                assert stages.content.plain.count("[OK]") == 7
+                assert "Analysis complete" in current.content and not button.disabled
+                assert str(workspace) in screen.query_one("#analysis-result", Static).content
+            assert not screen.busy
+            await pilot.pause()
+            assert screen.query_one("#analysis-details", VerticalScroll).max_scroll_x == 0
+            assert progress.region.right <= size[0]
+            assert button.region.bottom <= size[1] - 1
     run_journey(journey())
 
 

@@ -163,7 +163,8 @@ class ReviewForm(ModalScreen):
         if event.button.id == "technical":
             return self.app.push_screen(Details("Technical validation details", self.details))
         if event.button.id == "cancel":
-            return self.dismiss(None)
+            self.dismiss(None)
+            return
         if event.button.id != "save":
             return
         values = {}
@@ -397,9 +398,11 @@ class AnalysisScreen(BackScreen):
     def compose(self) -> ComposeResult:
         yield Header()
         yield Label("C1 analysis · existing local models and deterministic checks", classes="title")
-        yield ProgressBar(total=len(STAGES), id="progress")
-        yield Static("", id="stages", markup=False)
-        yield Static("", id="analysis-result", markup=False)
+        yield ProgressBar(total=len(STAGES), id="progress", show_eta=False)
+        yield Static("Waiting to start analysis.", id="analysis-current", markup=False)
+        with VerticalScroll(id="analysis-details"):
+            yield Static("", id="stages", markup=False)
+            yield Static("", id="analysis-result", markup=False)
         yield Button("Open requirement review", id="open-review", disabled=True, variant="primary")
         yield Footer()
 
@@ -408,13 +411,18 @@ class AnalysisScreen(BackScreen):
         self.analyse()
 
     def render_stages(self):
-        self.query_one("#stages", Static).update("\n".join(f"{self.states[key].upper():10} {label}" for key, label in STAGES.items()))
+        # ASCII symbols remain readable in Windows terminals with legacy encodings.
+        symbols = {"completed": "[OK]", "running": "[>]", "pending": "[ ]", "failed": "[X]"}
+        styles = {"completed": "green", "running": "bold reverse", "failed": "bold red"}
+        rows = [Text(f"{symbols.get(self.states[key], '[ ]')} {label}",
+                     style=styles.get(self.states[key], "dim")) for key, label in STAGES.items()]
+        self.query_one("#stages", Static).update(Text("\n").join(rows))
         self.query_one(ProgressBar).update(progress=sum(v == "completed" for v in self.states.values()))
 
     def stage(self, key, status, detail):
         self.states[key] = status
         self.render_stages()
-        self.query_one("#analysis-result", Static).update(detail)
+        self.query_one("#analysis-current", Static).update(detail or STAGES[key])
 
     @work(thread=True, exit_on_error=False)
     def analyse(self):
@@ -433,7 +441,8 @@ class AnalysisScreen(BackScreen):
 
     def ready(self, session):
         self.session, self.busy = session, False
-        self.stage("review", "completed", "Saved session: " + str(session.workspace))
+        self.stage("review", "completed", "Analysis complete. Ready for requirement review.")
+        self.query_one("#analysis-result", Static).update("Saved session: " + str(session.workspace))
         self.query_one("#open-review", Button).disabled = False
 
     def failed(self, workspace, error):
@@ -442,6 +451,8 @@ class AnalysisScreen(BackScreen):
             if state == "running":
                 self.states[key] = "failed"
         self.render_stages()
+        self.query_one("#analysis-current", Static).update("Analysis stopped.")
+        self.query_one("#open-review", Button).disabled = True
         self.query_one("#analysis-result", Static).update("Analysis incomplete. Existing data preserved.\n" + error + "\nRetained workspace: " + str(workspace))
 
     def on_button_pressed(self, event):

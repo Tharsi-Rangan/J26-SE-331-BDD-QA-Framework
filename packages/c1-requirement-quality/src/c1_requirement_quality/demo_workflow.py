@@ -156,6 +156,7 @@ def _delete_saved_session(root: Path, session_id: str, *, confirmed=False, activ
     """
     import re
     import shutil
+    import stat
     from contextlib import ExitStack
     from c1_requirement_quality.workflow_persistence import _reject_ancestry_reparse
     if confirmed is not True:
@@ -219,16 +220,38 @@ def _delete_saved_session(root: Path, session_id: str, *, confirmed=False, activ
     # The root and final resolved target were checked before recursive removal.
     # Python's rmtree does not traverse directory symlinks/junctions; preflight
     # above also rejects reparse points and protects external SRS/model paths.
+    def remove_readonly_file(function, name, error):
+        # Retry only Windows read-only file unlinks, never directory/ACL errors.
+        if os.name != "nt" or function is not os.unlink or not isinstance(error, PermissionError):
+            raise error
+        path = Path(name)
+        _reject_ancestry_reparse(path)
+        if path == target or not path.resolve().is_relative_to(target):
+            raise error
+        info = path.lstat()
+        # chmod affects all hard links to a file, including external originals.
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or not info.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY):
+            raise error
+        path.chmod(info.st_mode | stat.S_IWRITE)
+        function(path)
+
+    def unlink_owned(path):
+        try:
+            path.unlink()
+        except OSError as error:
+            remove_readonly_file(os.unlink, path, error)
+
     for path in target.iterdir():
         if path.name in {"session.json", ".deleting"}:
             continue
         _reject_ancestry_reparse(path)
         if path.is_dir():
-            shutil.rmtree(path)
+            shutil.rmtree(path, onexc=remove_readonly_file)
         else:
-            path.unlink()
-    meta_path.unlink()
-    marker.unlink()
+            unlink_owned(path)
+    unlink_owned(meta_path)
+    unlink_owned(marker)
     target.rmdir()
 
 

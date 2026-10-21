@@ -3,6 +3,8 @@ import json
 import uuid
 import socket
 import hashlib
+import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -42,6 +44,52 @@ def test_confirmation_required_and_only_selected_owned_tree_is_deleted(saved_ses
     assert not selected.exists()
     assert (other / "artifacts/result.json").read_text() == "synthetic result"
     assert source.read_bytes() == original
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows read-only unlink regression")
+@pytest.mark.parametrize("relative", [
+    ".c1-run-pending-test/c1/internal/source/synthetic.docx", "synthetic.docx",
+])
+def test_windows_readonly_owned_file_is_deleted_without_changing_external_files(saved_sessions, relative):
+    root, source, (selected, other) = saved_sessions
+    archived = selected / relative
+    archived.parent.mkdir(parents=True, exist_ok=True)
+    archived.write_bytes(b"synthetic archived DOCX")
+    peer_file = other / "artifacts/result.json"
+    preserved = {path: path.read_bytes() for path in (source, peer_file)}
+    for path in (archived, source, peer_file):
+        path.chmod(stat.S_IREAD)
+    attributes = {path: path.stat().st_file_attributes for path in preserved}
+    try:
+        assert archived.stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY
+        delete_saved_session(root, selected.name, confirmed=True)
+        assert not selected.exists()
+        for path, raw in preserved.items():
+            assert path.read_bytes() == raw
+            assert path.stat().st_file_attributes == attributes[path]
+    finally:
+        for path in (archived, source, peer_file):
+            if path.exists():
+                path.chmod(stat.S_IWRITE)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows read-only hard-link protection")
+def test_windows_readonly_shared_file_is_not_made_writable(saved_sessions):
+    root, source, (selected, other) = saved_sessions
+    archived = selected / "artifacts/shared.docx"
+    os.link(source, archived)
+    original = source.read_bytes()
+    source.chmod(stat.S_IREAD)
+    attributes = source.stat().st_file_attributes
+    try:
+        with pytest.raises(PermissionError):
+            delete_saved_session(root, selected.name, confirmed=True)
+        assert source.read_bytes() == original
+        assert source.stat().st_file_attributes == attributes
+        assert archived.exists() and other.exists()
+        assert (selected / "session.json").exists() and (selected / ".deleting").exists()
+    finally:
+        source.chmod(stat.S_IWRITE)
 
 
 @pytest.mark.parametrize("identifier", ["", "..", "session-x", "../session-" + "a" * 32,
@@ -125,7 +173,7 @@ def test_partial_failure_retains_picker_metadata_and_allows_explicit_retry(saved
     import shutil
     root, source, (selected, other) = saved_sessions
     remove = shutil.rmtree
-    def failed(path):
+    def failed(path, **kwargs):
         raise PermissionError("synthetic locked artifact")
     monkeypatch.setattr(shutil, "rmtree", failed)
     with pytest.raises(PermissionError, match="synthetic"):
@@ -136,7 +184,9 @@ def test_partial_failure_retains_picker_metadata_and_allows_explicit_retry(saved
     assert not selected.exists() and other.exists() and source.exists()
 
 
-def test_saved_session_picker_cancel_and_confirmation_capture_selected_session(saved_sessions):
+@pytest.mark.parametrize("readonly", [False, pytest.param(True, marks=pytest.mark.skipif(
+    os.name != "nt", reason="Windows read-only confirmed deletion"))])
+def test_saved_session_picker_cancel_and_confirmation_capture_selected_session(saved_sessions, readonly):
     from test_tui import run_journey
     from textual.widgets import OptionList
     from c1_requirement_quality.tui import C1App, SessionsScreen, DeleteSessionConfirmation
@@ -148,6 +198,10 @@ def test_saved_session_picker_cancel_and_confirmation_capture_selected_session(s
             picker = app.screen
             assert isinstance(picker, SessionsScreen)
             selected, other = picker.paths
+            archived = selected / "artifacts/synthetic.docx"
+            if readonly:
+                archived.write_bytes(b"synthetic archived DOCX")
+                archived.chmod(stat.S_IREAD)
             assert await pilot.click("#delete-session")
             await pilot.pause()
             await pilot.wait_for_scheduled_animations()
@@ -155,6 +209,8 @@ def test_saved_session_picker_cancel_and_confirmation_capture_selected_session(s
             assert await pilot.click("#cancel")
             await pilot.pause()
             assert selected.exists() and other.exists()
+            if readonly:
+                assert archived.stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY
             assert await pilot.click("#delete-session")
             await pilot.pause()
             await pilot.wait_for_scheduled_animations()

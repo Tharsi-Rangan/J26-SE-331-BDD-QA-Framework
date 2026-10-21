@@ -74,12 +74,41 @@ def test_mocked_cli_demonstration_preserves_every_input(validated, tmp_path, fak
 
 
 def test_low_memory_refuses_before_model_validation(validated, tmp_path, fake_adapter, monkeypatch, capsys):
-    monkeypatch.setattr(diagnostics, "available_memory_bytes", lambda: 2 * 1024 ** 3)
+    monkeypatch.setattr(diagnostics, "available_memory_bytes", lambda: 2 * 1024 ** 3 - 1)
     monkeypatch.setattr(diagnostics.DistilBertDefectClassifier, "validate_checkpoint", lambda self: pytest.fail("Must not access checkpoint"))
     output = tmp_path / "no.json"
     assert cli.main(["diagnose-defects", "--in", str(validated), "--out", str(output)]) == 1
-    assert "at least 3 GiB required" in capsys.readouterr().err
+    assert "at least 2 GiB required" in capsys.readouterr().err
     assert not output.exists() and fake_adapter == []
+
+
+def test_exact_two_gib_allows_all_classifications(validated, tmp_path, fake_adapter, monkeypatch):
+    monkeypatch.setattr(diagnostics, "available_memory_bytes", lambda: 2 * 1024 ** 3)
+    output = tmp_path / "two-gib.json"
+    diagnostics.defect_diagnostics_run(validated, output)
+    report = json.loads(output.read_bytes())
+    assert diagnostics.MIN_AVAILABLE_BYTES == report["available_ram_before_bytes"] == 2 * 1024 ** 3
+    assert report["inference_batch_size"] == 1
+    assert len(fake_adapter) == len(report["requirements"]) == 2
+
+
+def test_shared_rag_guard_still_requires_three_gib(monkeypatch):
+    monkeypatch.setattr(diagnostics, "available_memory_bytes", lambda: 2 * 1024 ** 3)
+    with pytest.raises(RuntimeError, match="at least 3 GiB required"):
+        diagnostics._require_memory()
+    monkeypatch.setattr(diagnostics, "available_memory_bytes", lambda: 3 * 1024 ** 3)
+    assert diagnostics._require_memory() == 3 * 1024 ** 3
+
+
+def test_memory_drop_between_requirements_does_not_publish(validated, tmp_path, fake_adapter, monkeypatch):
+    readings = iter([2 * 1024 ** 3, 2 * 1024 ** 3, 2 * 1024 ** 3 - 1])
+    monkeypatch.setattr(diagnostics, "available_memory_bytes", lambda: next(readings))
+    original = validated.read_bytes()
+    output = tmp_path / "no-partial.json"
+    with pytest.raises(RuntimeError, match="at least 2 GiB required"):
+        diagnostics.defect_diagnostics_run(validated, output)
+    assert len(fake_adapter) == 1 and not output.exists()
+    assert validated.read_bytes() == original
 
 
 def test_checkpoint_revalidated_before_publication(validated, tmp_path, fake_adapter, monkeypatch):
@@ -118,14 +147,18 @@ def test_existing_output_is_preserved(validated, tmp_path, fake_adapter):
     assert output.read_text() == "preserve" and fake_adapter == []
 
 
-def test_out_of_memory_never_publishes_partial_results(validated, tmp_path, fake_adapter, monkeypatch, capsys):
+@pytest.mark.parametrize("completed", [0, 1])
+def test_out_of_memory_never_publishes_partial_results(validated, tmp_path, fake_adapter, monkeypatch, capsys, completed):
+    original_classify = diagnostics.DistilBertDefectClassifier.classify
     def fail(self, *args, **kwargs):
+        if len(fake_adapter) < completed:
+            return original_classify(self, *args, **kwargs)
         raise MemoryError()
     monkeypatch.setattr(diagnostics.DistilBertDefectClassifier, "classify", fail)
     output = tmp_path / "no.json"
     assert cli.main(["diagnose-defects", "--in", str(validated), "--out", str(output)]) == 1
     assert "Insufficient memory during DistilBERT inference" in capsys.readouterr().err
-    assert not output.exists()
+    assert len(fake_adapter) == completed and not output.exists()
 
 
 def test_memory_measurement_failure_is_closed(validated, tmp_path, fake_adapter, monkeypatch):
