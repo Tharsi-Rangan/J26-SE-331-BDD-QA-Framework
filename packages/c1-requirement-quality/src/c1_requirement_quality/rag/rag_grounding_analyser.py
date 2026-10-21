@@ -9,7 +9,7 @@ import gc
 
 from c1_requirement_quality.rag.fact_extractor import Fact, extract_facts
 from c1_requirement_quality.rag.embedding_validation import EmbeddingValidationError
-from c1_requirement_quality.rag.retriever import DenseRetriever
+from c1_requirement_quality.rag.retriever import DenseRetriever, validate_top_k
 from c1_requirement_quality.rag.model_loading import RAGModelLoadError
 from c1_requirement_quality.rag.verifier import (
     FactVerifier,
@@ -25,6 +25,7 @@ class RAGGroundingAnalyser:
     def __init__(self, srs_text: str, *, embedder: Any | None = None,
                  verifier: FactVerifier | None = None, top_k: int = 5,
                  use_spacy: bool = True) -> None:
+        validate_top_k(top_k)
         self.retriever = DenseRetriever.from_srs_text(srs_text, embedder=embedder)
         self.verifier = verifier or FactVerifier(LocalNLI())
         self.top_k = top_k
@@ -84,6 +85,13 @@ class RAGGroundingAnalyser:
         return tuple(names)
 
     def analyse(self, requirement_text: str) -> dict[str, object]:
+        # top_k is public and may have changed since construction. Reject it
+        # even for empty/no-fact inputs, and release any earlier inference state.
+        try:
+            validate_top_k(self.top_k)
+        except ValueError:
+            self.release()
+            raise
         facts = extract_facts(requirement_text, use_spacy=self.use_spacy)
         diagnostics: list[dict[str, object]] = []
         evidence: list[dict[str, object]] = []

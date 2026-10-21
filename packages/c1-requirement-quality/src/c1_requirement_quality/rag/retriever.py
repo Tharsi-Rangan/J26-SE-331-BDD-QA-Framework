@@ -43,6 +43,12 @@ class RetrievalResult:
         return res
 
 
+def validate_top_k(top_k: object) -> None:
+    """Require a concrete positive integer without coercion or bool-as-int."""
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k <= 0:
+        raise ValueError("top_k must be a positive integer")
+
+
 def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
     """Compute the existing [0, 1] cosine score without overflow/underflow.
 
@@ -231,8 +237,7 @@ class DenseRetriever:
         """Retrieve top_k most similar SRS chunks for a query string."""
         if not isinstance(query, str):
             raise TypeError("query must be a string")
-        if not isinstance(top_k, int) or top_k <= 0:
-            raise ValueError("top_k must be a positive integer")
+        validate_top_k(top_k)
         if self._embedding_error is not None:
             raise EmbeddingValidationError(self._embedding_error)
 
@@ -259,21 +264,21 @@ class DenseRetriever:
             dimensions=len(self._indexed_chunks[0].embedding),
         )[0]
 
-        results: list[RetrievalResult] = []
+        scored_chunks: list[tuple[float, SRSChunk]] = []
         for chunk in self._indexed_chunks:
             if chunk.embedding is None:
                 raise EmbeddingValidationError("Document index contains a missing embedding")
             sim = _cosine_similarity(query_embedding, chunk.embedding)
-            results.append(
-                RetrievalResult(
-                    chunk_id=chunk.chunk_id,
-                    text=chunk.text,
-                    section=chunk.section,
-                    similarity=round(sim, 4),
-                    start_line=chunk.start_line,
-                    end_line=chunk.end_line,
-                )
-            )
+            scored_chunks.append((sim, chunk))
 
-        results.sort(key=lambda r: (-r.similarity, r.start_line))
-        return results[:top_k]
+        # Python's stable sort preserves original chunk order for exact ties.
+        # Round only after ranking and selection, at the existing public boundary.
+        scored_chunks.sort(key=lambda item: -item[0])
+        return [RetrievalResult(
+            chunk_id=chunk.chunk_id,
+            text=chunk.text,
+            section=chunk.section,
+            similarity=round(sim, 4),
+            start_line=chunk.start_line,
+            end_line=chunk.end_line,
+        ) for sim, chunk in scored_chunks[:top_k]]

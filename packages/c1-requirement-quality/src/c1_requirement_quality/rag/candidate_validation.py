@@ -17,6 +17,7 @@ from c1_requirement_quality.refinement import stable_candidate_id
 from c1_requirement_quality.source_integrity import sha256, verify_source, VerifiedWorkflowContext, _verify_snapshot
 from c1_requirement_quality.workflow_persistence import load_state
 from c1_requirement_quality.rag.rag_grounding_analyser import RAGGroundingAnalyser
+from c1_requirement_quality.rag.retriever import validate_top_k
 
 POLICY = "c1-candidate-rag-v1"
 
@@ -38,7 +39,7 @@ def verification_policy() -> dict[str, Any]:
         "nli": {"score": "finite-real-required-v1", "truncation": True,
                 "label_mapping": "contradiction-entailment-neutral-v1",
                 "confidence_threshold": None},
-        "retrieval": "dense-srs-chunks-validated-scaled-cosine-v2",
+        "retrieval": "dense-srs-chunks-validated-scaled-cosine-full-precision-source-order-v3",
     }
     return {"version": 1, "configuration": configuration,
             "sha256": sha256(_canonical(configuration))}
@@ -157,8 +158,7 @@ def _candidate_snapshot(input_path: Path, source: Path, requirement_id: str,
     """Bind candidate facts and identity to one authenticated parsed snapshot."""
     if not isinstance(candidate_text, str) or not candidate_text.strip():
         raise ValueError("Candidate text must be nonempty")
-    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k <= 0:
-        raise ValueError("top_k must be a positive integer")
+    validate_top_k(top_k)
     text, manifest, artifact, state = _verify_snapshot(input_path, source)
     validate_contract_artifact(artifact)
     rows = [r for r in artifact["requirements"] if r["requirement_id"] == requirement_id]

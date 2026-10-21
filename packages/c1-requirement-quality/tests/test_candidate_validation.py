@@ -204,6 +204,7 @@ def test_prior_label_policy_receipt_requires_revalidation_without_rewriting(cont
     ("symbolic", "obligation-and-numeric-interval-source-labels-v3"),
     ("applicability", "explicit-obligation-source-labels-v3"),
     ("retrieval", "dense-srs-chunks-v1"),
+    ("retrieval", "dense-srs-chunks-validated-scaled-cosine-v2"),
 ])
 def test_pre_safety_receipt_requires_revalidation_without_inference_or_rewriting(context, monkeypatch, field, previous):
     current = service.verification_policy

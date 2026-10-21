@@ -49,10 +49,14 @@ async def submit(app, pilot, values, *, confirm=True):
     if confirm and form.query("#confirmed"):
         checkbox = form.query_one("#confirmed", Checkbox)
         checkbox.scroll_visible(animate=False)
-        await pilot.pause()
-        await pilot.click("#confirmed")
-    await pilot.click("#save")
-    await pilot.pause()
+        await pilot.wait_for_scheduled_animations()
+        assert await pilot.click("#confirmed")
+        assert checkbox.value
+    # Mouse coordinates must follow settled layout, and dismissal callbacks
+    # must register their workers before we wait for the operation to finish.
+    await pilot.wait_for_scheduled_animations()
+    assert await pilot.click("#save")
+    await pilot.wait_for_scheduled_animations()
     await app.workers.wait_for_complete()
     await pilot.pause()
 
@@ -170,16 +174,30 @@ def test_import_progress_uses_actual_stage_events_with_injected_models(context, 
     source.write_text("# Requirements\n1. The system shall retain logs.\n")
     original = source.read_bytes()
     async def journey():
+        analysis_finished = asyncio.Event()
+        original_ready, original_failed = AnalysisScreen.ready, AnalysisScreen.failed
+        def ready(screen, session):
+            original_ready(screen, session)
+            analysis_finished.set()
+        def failed(screen, workspace, error):
+            original_failed(screen, workspace, error)
+            analysis_finished.set()
+        monkeypatch.setattr(AnalysisScreen, "ready", ready)
+        monkeypatch.setattr(AnalysisScreen, "failed", failed)
         app = C1App(root=tmp_path / "sessions", classifier=Classifier(), analyser_factory=factory)
         async with app.run_test(size=(120, 42)) as pilot:
             await pilot.press("enter")
             app.screen.query_one(Input).value = str(source)
             await pilot.click("#preview")
             await pilot.click("#analyse")
+            # Mount may register the worker after a worker-manager snapshot.
+            # Wait for the real terminal UI callback, including the failure path.
+            await asyncio.wait_for(analysis_finished.wait(), timeout=30)
             await app.workers.wait_for_complete()
             await pilot.pause()
             assert isinstance(app.screen, AnalysisScreen)
-            assert all(state == "completed" for state in app.screen.states.values())
+            assert all(state == "completed" for state in app.screen.states.values()), (
+                app.screen.states, str(app.screen.query_one("#analysis-result", Static).render()))
             await pilot.click("#open-review")
             assert isinstance(app.screen, SessionScreen)
             assert app.screen.session.initial_ml_predictions()

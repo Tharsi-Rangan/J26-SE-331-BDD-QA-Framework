@@ -119,12 +119,12 @@ def test_safe_cosine_for_large_small_and_subnormal_finite_vectors(magnitude):
     assert [r.similarity for r in results] == [1.0, 0.0]
 
 
-def test_ordinary_cosine_and_rounded_score_tie_order_are_preserved():
+def test_ordinary_cosine_and_rounded_presentation_preserve_full_precision_order():
     assert cosine_similarity([3, 4], [1, 0]) == pytest.approx(0.6)
     retriever = DenseRetriever.from_srs_text("first\n\nsecond\n\nthird", embedder=Responses(
         ((1.0, 0.00002), (1.0, 0.00001), (0.0, 1.0)), ((1.0, 0.0),), ((0.0, 1.0),)))
     first = retriever.retrieve("query", top_k=2)
-    assert [(r.text, r.similarity) for r in first] == [("first", 1.0), ("second", 1.0)]
+    assert [(r.text, r.similarity) for r in first] == [("second", 1.0), ("first", 1.0)]
     assert retriever.retrieve("next query", top_k=1)[0].text == "third"
     assert retriever._embedder.calls == 3  # documents encoded once
 
