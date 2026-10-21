@@ -88,6 +88,54 @@ def _read_candidate_reference(workspace: Path, event: dict[str, Any]) -> dict[st
     return reference
 
 
+def current_candidate_references(workspace, events, context, *, analyser_factory=None,
+                                 candidate_id=None, allow_stale_models=False, _verified_snapshot=None):
+    """Verify retained attempts; only current evidence can replace an error attempt."""
+    from c1_requirement_quality.source_integrity import resolve_workflow_policy
+    from c1_requirement_quality.rag.candidate_validation import (
+        load_candidate_validation, StaleCandidateValidationError, HistoricalCandidatePolicyError,
+    )
+    from c1_requirement_quality.rag.rag_grounding_analyser import RAGGroundingAnalyser
+    if _verified_snapshot is None:
+        _, _, manifest, state = resolve_workflow_policy(context)
+    else:
+        manifest, state = _verified_snapshot
+    identity = _candidate_snapshot_identity(manifest, state)
+    current = {}
+    stale_models = {}
+    for event in events:
+        if event["kind"] != "candidate_evidence_registered":
+            continue
+        reference = _read_candidate_reference(workspace, event)
+        if event["snapshot_identity"] != identity:
+            continue
+        if candidate_id is not None and reference["candidate_id"] != candidate_id:
+            continue
+        evidence = candidate_evidence_path(workspace, reference["evidence"])
+        try:
+            record = load_candidate_validation(evidence, context.input_path, context.source,
+                reference["requirement_id"], reference["candidate_text"],
+                expected_sha256=reference["receipt_sha256"], top_k=reference["top_k"],
+                analyser_factory=analyser_factory or RAGGroundingAnalyser)
+        except HistoricalCandidatePolicyError:
+            continue
+        except StaleCandidateValidationError as error:
+            stale_models[reference["candidate_id"]] = error
+            continue
+        if (record["binding"] != reference["binding"] or record["models"] != reference["models"]
+                or record["binding"]["candidate_id"] != reference["candidate_id"]):
+            raise ValueError("Candidate registry evidence binding mismatch")
+        cid = reference["candidate_id"]
+        if cid in current and current[cid][2]["completion_status"] == "completed":
+            raise ValueError("Duplicate candidate registry reference")
+        current[cid] = (event, reference, record)
+    if not allow_stale_models:
+        for cid, error in stale_models.items():
+            if cid not in current:
+                raise error
+    return current
+
+
 def restore_candidate_receipts(workspace: Path, context, *, analyser_factory=None):
     """Use journal-retained digests, never a receipt read from evidence itself.
 
@@ -109,10 +157,9 @@ def restore_candidate_receipts(workspace: Path, context, *, analyser_factory=Non
     factory = analyser_factory or RAGGroundingAnalyser
     receipts = {}
     top_k = None
-    for event in session.events:
-        if event["kind"] != "candidate_evidence_registered":
-            continue
-        reference = _read_candidate_reference(workspace, event)
+    for event, reference, record in current_candidate_references(
+            workspace, session.events, context, analyser_factory=factory,
+            _verified_snapshot=(manifest, state)).values():
         # Replay verified this identity against the actual snapshot active at
         # registration, not just against a caller-provided snapshot identifier.
         identity = event["snapshot_identity"]
@@ -121,10 +168,6 @@ def restore_candidate_receipts(workspace: Path, context, *, analyser_factory=Non
         if identity != current_identity:
             continue
         evidence = candidate_evidence_path(workspace, reference["evidence"])
-        record = load_candidate_validation(evidence, context.input_path, context.source,
-            reference["requirement_id"], reference["candidate_text"],
-            expected_sha256=reference["receipt_sha256"], top_k=reference["top_k"],
-            analyser_factory=factory)
         if (record["binding"] != reference.get("binding")
                 or record["models"] != reference.get("models")
                 or record["binding"]["candidate_id"] != reference.get("candidate_id")):
@@ -179,23 +222,14 @@ def build_parent_evidence_links(parent_context, registry_workspace: Path, candid
     # that event, including historical parents after the session has advanced.
     session = DemoSession(registry_workspace, _registry_anchor=registry_anchor,
                           analyser_factory=analyser_factory)
-    registered = {}
-    for event in session.events:
-        if event["kind"] != "candidate_evidence_registered":
-            continue
-        reference = _read_candidate_reference(registry_workspace, event)
-        if event["snapshot_identity"] != identity:
-            continue
-        cid = reference["candidate_id"]
-        if cid in registered:
-            raise ValueError("Duplicate parent evidence registration")
-        registered[cid] = (event, reference)
     factory = analyser_factory or RAGGroundingAnalyser
+    registered = current_candidate_references(registry_workspace, session.events, parent_context,
+                                             analyser_factory=factory, _verified_snapshot=(manifest, state))
     links = []
     for cid in candidate_ids:
         if cid not in registered:
             raise ValueError("Parent evidence has no trusted registration")
-        event, reference = registered[cid]
+        event, reference, record = registered[cid]
         evidence = candidate_evidence_path(registry_workspace, reference["evidence"])
         record = load_candidate_validation(evidence, parent_context.input_path, parent_context.source,
             reference["requirement_id"], reference["candidate_text"],

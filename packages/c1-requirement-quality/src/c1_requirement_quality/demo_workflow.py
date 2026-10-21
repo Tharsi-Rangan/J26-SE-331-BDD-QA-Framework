@@ -64,9 +64,12 @@ def _write(path: Path, value: Any) -> None:
 
 
 @contextmanager
-def _session_lock(workspace: Path):
+def _session_lock(workspace: Path, *, name=".demo.lock", conflict_error=RuntimeError,
+                  _allow_deleting=False):
     """OS releases this lock even after a hard crash; no stale PID-file replay."""
-    with (workspace / ".demo.lock").open("a+b") as stream:
+    if not _allow_deleting and (workspace / ".deleting").exists():
+        raise RuntimeError("Session deletion is in progress")
+    with (workspace / name).open("a+b") as stream:
         try:
             if os.name == "nt":
                 import msvcrt
@@ -76,8 +79,10 @@ def _session_lock(workspace: Path):
                 import fcntl
                 fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            raise RuntimeError("Another terminal owns this demo session; no changes made") from None
+            raise conflict_error("Another terminal owns this demo session; no changes made") from None
         try:
+            if not _allow_deleting and (workspace / ".deleting").exists():
+                raise RuntimeError("Session deletion is in progress")
             yield
         finally:
             if os.name == "nt":
@@ -85,6 +90,146 @@ def _session_lock(workspace: Path):
                 msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
             else:
                 fcntl.flock(stream, fcntl.LOCK_UN)
+
+
+def inspect_saved_history(workspace: Path):
+    """Read retained local bytes and journal hashes, never authorize old lineage.
+
+    Published policy-bound ancestry still needs current validation. This view
+    intentionally supplies no workflow context, approvals, or export capability.
+    """
+    from c1_requirement_quality.source_integrity import _verify_source_local
+    from c1_requirement_quality.workflow_persistence import _reject_ancestry_reparse
+    workspace = workspace.resolve()
+    _reject_ancestry_reparse(workspace)
+    meta = json.loads((workspace / "session.json").read_bytes())
+    if meta.get("version") != 1:
+        raise ValueError("Unsupported session metadata")
+    source = Path(meta["source"])
+    if _hash(source.read_bytes()) != meta["source_sha256"]:
+        raise ValueError("Session SRS changed")
+    artifact = Path(meta["base_artifact"])
+    if meta.get("base_sha256") and _hash(artifact.read_bytes()) != meta["base_sha256"]:
+        raise ValueError("Session base artifact changed")
+    _, _, data = _verify_source_local(artifact, source)
+    events = _verified_journal(workspace)
+    pending = None
+    for event in events:
+        if event["kind"] == "pending":
+            if pending is not None or event["parent"] != str(artifact):
+                raise ValueError("Invalid historical operation ordering")
+            pending = event
+        elif event["kind"] in {"completed", "cancelled"}:
+            if pending is None or event["operation_id"] != pending["operation_id"]:
+                raise ValueError("Orphan historical operation")
+            if event["kind"] == "completed":
+                artifact = Path(pending["out"]) / "c1/validated_requirements.json"
+                if _hash(artifact.read_bytes()) != event["artifact_sha256"]:
+                    raise ValueError("Historical artifact digest mismatch")
+                _, _, data = _verify_source_local(artifact, source)
+            pending = None
+    return {"source": source, "artifact": data, "events": events,
+            "current_policy_authorized": False}
+
+
+def delete_saved_session(root: Path, session_id: str, *, confirmed=False, active_workspaces=()):
+    import re
+    from c1_requirement_quality.workflow_persistence import _reject_ancestry_reparse
+    if confirmed is not True:
+        raise ValueError("Explicit deletion confirmation required")
+    if not isinstance(session_id, str) or not re.fullmatch(r"session-[0-9a-f]{32}", session_id):
+        raise ValueError("Unsafe session identifier")
+    _reject_ancestry_reparse(root)
+    root = root.resolve(strict=True)
+    if any(p.name.lower() in {".git", ".venv", "models", "node_modules"} for p in (root, *root.parents)):
+        raise ValueError("Protected session storage root")
+    with _session_lock(root, name=".delete-" + session_id + ".lock"):
+        return _delete_saved_session(root, session_id, confirmed=confirmed, active_workspaces=active_workspaces)
+
+
+def _delete_saved_session(root: Path, session_id: str, *, confirmed=False, active_workspaces=()):
+    """Delete one confirmed, owned session; never follow metadata paths or links.
+
+    There is no session index: the picker enumerates session.json files. Keep
+    that metadata until all owned artifacts are removed, including on failure.
+    The deletion marker blocks new session operations after locks are checked.
+    """
+    import re
+    import shutil
+    from contextlib import ExitStack
+    from c1_requirement_quality.workflow_persistence import _reject_ancestry_reparse
+    if confirmed is not True:
+        raise ValueError("Explicit deletion confirmation required")
+    if not isinstance(session_id, str) or not re.fullmatch(r"session-[0-9a-f]{32}", session_id):
+        raise ValueError("Unsafe session identifier")
+    _reject_ancestry_reparse(root)
+    root = root.resolve(strict=True)
+    target = root / session_id
+    _reject_ancestry_reparse(target)
+    if not target.is_dir() or target.resolve().parent != root:
+        raise ValueError("Deletion must stay inside the designated session root")
+    if any(Path(path).resolve() == target for path in active_workspaces):
+        raise ValueError("An active session cannot be deleted")
+    meta_path = target / "session.json"
+    meta = json.loads(meta_path.read_bytes())
+    if (not isinstance(meta, dict) or type(meta.get("version")) is not int or meta["version"] != 1
+            or not isinstance(meta.get("source"), str)
+            or not Path(meta["source"]).is_absolute()
+            or not isinstance(meta.get("base_artifact"), str)
+            or not Path(meta["base_artifact"]).is_absolute()
+            or not isinstance(meta.get("source_sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", meta["source_sha256"])):
+        raise ValueError("Malformed session metadata; deletion refused")
+    original = Path(meta["source"]).resolve()
+    archive = target / "initial/c1/internal/source"
+    if original.is_relative_to(target) and not original.is_relative_to(archive):
+        raise ValueError("Refusing to delete a source outside the owned source archive")
+    # Imported sessions can retain another session's artifact/source rather
+    # than owning a copy. Refuse deletion of data still used by a saved peer.
+    for peer in root.glob("session-*/session.json"):
+        if peer.parent == target:
+            continue
+        _reject_ancestry_reparse(peer)
+        try:
+            other = json.loads(peer.read_bytes())
+            if not isinstance(other, dict):
+                raise ValueError("Malformed peer session")
+        except (ValueError, OSError) as error:
+            raise ValueError("Cannot establish saved-session ownership; peer metadata is unreadable") from error
+        if any(isinstance(other.get(key), str) and Path(other[key]).resolve().is_relative_to(target)
+               for key in ("source", "base_artifact")):
+            raise ValueError("Another saved session depends on this session's source or artifacts")
+    for directory, dirs, files in os.walk(target, followlinks=False):
+        for name in dirs + files:
+            path = Path(directory) / name
+            _reject_ancestry_reparse(path)
+            if path.is_dir() and name.lower() in {".git", ".venv", "models", "node_modules"}:
+                raise ValueError("Protected data found inside session; deletion refused")
+    marker = target / ".deleting"
+    # A previous partial deletion keeps metadata and can be explicitly retried.
+    with ExitStack() as locks:
+        locks.enter_context(_session_lock(target, _allow_deleting=True))
+        marker.touch(exist_ok=True)
+        try:
+            for path in list(target.glob(".validate-*.lock")) + list(target.glob(".view-*.lock")):
+                locks.enter_context(_session_lock(target, name=path.name, _allow_deleting=True))
+        except Exception:
+            marker.unlink()
+            raise
+    # The root and final resolved target were checked before recursive removal.
+    # Python's rmtree does not traverse directory symlinks/junctions; preflight
+    # above also rejects reparse points and protects external SRS/model paths.
+    for path in target.iterdir():
+        if path.name in {"session.json", ".deleting"}:
+            continue
+        _reject_ancestry_reparse(path)
+        if path.is_dir():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+    meta_path.unlink()
+    marker.unlink()
+    target.rmdir()
 
 
 class DemoSession:
@@ -124,47 +269,50 @@ class DemoSession:
         if initial_hash is None:
             source = artifact.parent / "internal/source" / source.name
         workspace.mkdir(parents=True)
-        _write(workspace / "session.json", {"version": 1, "base_artifact": str(artifact),
-            "base_sha256": initial_hash, "source": str(source), "source_sha256": source_hash,
-            "expected_run_id": run_id if initial_hash is None else None,
-            "mandatory_ml": mandatory_ml, "mandatory_rag": mandatory_rag})
-        if initial_hash is None:
-            try:
-                cli.run(original_source, workspace / "initial", run_id, project_code,
-                        registry_path=registry, grounding_mode="rag" if mandatory_rag else "lexical",
-                        document_id=document_id, progress=progress, stage_progress=stage_progress,
-                        mandatory_rag=mandatory_rag)
-            except Exception as error:
-                if mandatory_rag and "Mandatory RAG grounding incomplete" in str(error):
-                    _write(workspace / "rag_failure.json", {"status": "incomplete", "error": str(error)})
-                raise
-        if mandatory_ml:
-            if stage_progress:
-                stage_progress("review", "pending", "Waiting for mandatory ML classification")
-                stage_progress("ml", "running", "Verifying and running local DistilBERT; experimental scores only")
-            try:
-                from c1_requirement_quality.ml.ml_diagnostics import defect_diagnostics_run
-                sidecar = workspace / "sidecars/initial-defect-predictions.json"
-                defect_diagnostics_run(artifact, sidecar, classifier=classifier)
-                _, manifest, data, _ = _verify_snapshot(artifact, source)
-                _, digest = _load_diagnostics(sidecar, data, manifest["artifact_sha256"], "distilbert")
-                _write(workspace / "ml_analysis.json", {
-                    "status": "completed", "input_sha256": manifest["artifact_sha256"],
-                    "sidecar_sha256": digest,
-                })
-            except Exception as error:
-                detail = f"{type(error).__name__}: {error}"
-                _write(workspace / "ml_failure.json", {"status": "incomplete", "error": detail})
-                if stage_progress: stage_progress("ml", "failed", detail)
-                raise ValueError(f"Mandatory ML classification incomplete: {detail}") from error
-            if stage_progress:
-                stage_progress("ml", "completed", "Five-label scores saved; no threshold or decision effect")
-                stage_progress("review", "running", "Verifying session and saved predictions")
-        return cls(workspace)
+        with _session_lock(workspace):
+            _write(workspace / "session.json", {"version": 1, "base_artifact": str(artifact),
+                "base_sha256": initial_hash, "source": str(source), "source_sha256": source_hash,
+                "expected_run_id": run_id if initial_hash is None else None,
+                "mandatory_ml": mandatory_ml, "mandatory_rag": mandatory_rag})
+            if initial_hash is None:
+                try:
+                    cli.run(original_source, workspace / "initial", run_id, project_code,
+                            registry_path=registry, grounding_mode="rag" if mandatory_rag else "lexical",
+                            document_id=document_id, progress=progress, stage_progress=stage_progress,
+                            mandatory_rag=mandatory_rag)
+                except Exception as error:
+                    if mandatory_rag and "Mandatory RAG grounding incomplete" in str(error):
+                        _write(workspace / "rag_failure.json", {"status": "incomplete", "error": str(error)})
+                    raise
+            if mandatory_ml:
+                if stage_progress:
+                    stage_progress("review", "pending", "Waiting for mandatory ML classification")
+                    stage_progress("ml", "running", "Verifying and running local DistilBERT; experimental scores only")
+                try:
+                    from c1_requirement_quality.ml.ml_diagnostics import defect_diagnostics_run
+                    sidecar = workspace / "sidecars/initial-defect-predictions.json"
+                    defect_diagnostics_run(artifact, sidecar, classifier=classifier)
+                    _, manifest, data, _ = _verify_snapshot(artifact, source)
+                    _, digest = _load_diagnostics(sidecar, data, manifest["artifact_sha256"], "distilbert")
+                    _write(workspace / "ml_analysis.json", {
+                        "status": "completed", "input_sha256": manifest["artifact_sha256"],
+                        "sidecar_sha256": digest,
+                    })
+                except Exception as error:
+                    detail = f"{type(error).__name__}: {error}"
+                    _write(workspace / "ml_failure.json", {"status": "incomplete", "error": detail})
+                    if stage_progress: stage_progress("ml", "failed", detail)
+                    raise ValueError(f"Mandatory ML classification incomplete: {detail}") from error
+                if stage_progress:
+                    stage_progress("ml", "completed", "Five-label scores saved; no threshold or decision effect")
+                    stage_progress("review", "running", "Verifying session and saved predictions")
+            return cls(workspace)
 
     def __init__(self, workspace: Path, *, _registry_anchor=None, analyser_factory=None,
                  _evidence_only=False):
         self.workspace = workspace.resolve()
+        if (self.workspace / ".deleting").exists():
+            raise ValueError("Session deletion is in progress; retained files can only be deleted through the saved-session picker")
         self._registry_anchor = _registry_anchor
         # Evidence reconstruction cannot supply approvals or publish operations.
         # It replays the same source-bound review actions at an exact journal
@@ -199,6 +347,7 @@ class DemoSession:
         self.prepared = None
         self._review_state = None
         self._approval_intents = []
+        self.historical_review = False
         for event in _verified_journal(self.workspace, _registry_anchor):
             if event["kind"] == "pending":
                 if self.pending is not None or event["parent"] != str(self.current):
@@ -304,16 +453,14 @@ class DemoSession:
         candidate = record["candidates"].get(cid)
         if candidate is None or candidate["status"] == "REJECTED":
             raise ValueError("Select a non-rejected candidate before approval intent")
-        refs = []
-        for event in self.events:
-            if (event["kind"] == "candidate_evidence_registered"
-                    and event["snapshot_identity"] == _candidate_snapshot_identity(manifest, parent)):
-                reference = _read_candidate_reference(self.workspace, event)
-                if reference["candidate_id"] == cid:
-                    refs.append((event, reference))
-        if len(refs) != 1:
+        from c1_requirement_quality.workflow_persistence import current_candidate_references
+        refs = current_candidate_references(self.workspace, self.events,
+            VerifiedWorkflowContext(self.current, self.source),
+            analyser_factory=self._analyser_factory, candidate_id=cid,
+            _verified_snapshot=(manifest, parent))
+        if cid not in refs:
             raise ValueError("Exactly one journal-registered candidate receipt required")
-        event, reference = refs[0]
+        event, reference, _ = refs[cid]
         if reference["requirement_id"] != rid or reference["candidate_text"] != candidate["text"]:
             raise ValueError("Candidate registry selection mismatch")
         context = CandidateGroundingContext(self.current, self.source,
@@ -361,8 +508,17 @@ class DemoSession:
         if type(event.get("review_version")) is not int or event["review_version"] not in {1, 2}:
             raise ValueError("Unsupported refinement review version")
         state = copy.deepcopy(self._review_state or parent)
-        if event.get("basis") != self._review_basis(state):
+        expected_basis = self._review_basis(state)
+        basis = event.get("basis")
+        from c1_requirement_quality.rag.candidate_validation import is_historical_policy
+        historical = (isinstance(basis, dict)
+            and basis.get("verification_policy") != expected_basis["verification_policy"]
+            and is_historical_policy(basis.get("verification_policy"))
+            and {k: v for k, v in basis.items() if k != "verification_policy"}
+                == {k: v for k, v in expected_basis.items() if k != "verification_policy"})
+        if basis != expected_basis and not historical:
             raise ValueError("Stale refinement review basis")
+        self.historical_review |= historical
         actor = event.get("reviewer")
         if not isinstance(actor, str) or not actor.strip():
             raise ValueError("Explicit reviewer required")
@@ -389,11 +545,12 @@ class DemoSession:
                 raise ValueError("Approval intent requires a separate exact selection decision")
             if decision != "approved" or action["selected_candidate_id"] != record["selected_candidate_id"]:
                 raise ValueError("Approval intent selection mismatch")
-            checked = self._review_evaluation(rid, state, review_version=event["review_version"])
-            if checked != event.get("eligibility"):
-                raise ValueError("Approval intent eligibility mismatch")
-            if not self._approval_is_eligible(checked, record):
-                raise ValueError("Candidate is not eligible for approval intent")
+            if not historical:
+                checked = self._review_evaluation(rid, state, review_version=event["review_version"])
+                if checked != event.get("eligibility"):
+                    raise ValueError("Approval intent eligibility mismatch")
+                if not self._approval_is_eligible(checked, record):
+                    raise ValueError("Candidate is not eligible for approval intent")
             if any(i["basis"] == event["basis"] and i["action"] == action for i in self._approval_intents):
                 raise ValueError("Repeated approval intent")
             if event.get("publication_authorized") is not False or event.get("bdd_ready_authorized") is not False:
@@ -484,8 +641,8 @@ class DemoSession:
                 raise ValueError("Explicit escalation resolution is required")
             if not record["escalation_active"]:
                 raise ValueError("No active escalation to resolve")
-            checked = self._review_evaluation(rid, state)
-            if (not checked["evaluation"]["candidate_eligible"]
+            checked = self._review_evaluation(rid, state) if not historical else None
+            if not historical and (not checked["evaluation"]["candidate_eligible"]
                     or checked["evaluation"]["quality_check"] != "pass"
                     or checked["consistency"]["status"] == "conflict"
                     or clarification_resolution(record, next(r["original_text"] for r in
@@ -578,6 +735,11 @@ class DemoSession:
             if requirement_ids is not None and rid not in requirement_ids:
                 continue
             questions = clarification_questions_for(row["original_text"])
+            from c1_requirement_quality.analysis.quality_analyser import has_responsible_subject, has_independent_obligations
+            if not has_responsible_subject(row["original_text"]):
+                questions.append("Who or what is the responsible subject of this obligation? Confirm the complete requirement wording.")
+            if has_independent_obligations(row["original_text"]):
+                questions.append("Which single obligation should this requirement express? Review the remaining obligations separately without changing the archived source or existing ID.")
             for finding in analyse_requirement(row["original_text"]):
                 if finding["type"] == "incomplete":
                     continue
@@ -944,7 +1106,14 @@ class DemoSession:
         self._append("review", artifact_sha256=_hash(self.current.read_bytes()), sidecar=str(sidecar.resolve()),
                      sidecar_sha256=_hash(sidecar.read_bytes()), accepted=accepted, item=item)
 
-    def validate_candidate_evidence(self, requirement_id: str, candidate_text: str, *, analyser_factory=None):
+    def validate_candidate_evidence(self, requirement_id: str, candidate_text: str, *, analyser_factory=None, retry=False):
+        """Serialize attempts for this candidate while retaining every prior attempt."""
+        name = ".validate-" + _hash(stable_candidate_id(requirement_id, candidate_text).encode())[:20] + ".lock"
+        with _session_lock(self.workspace, name=name, conflict_error=FileExistsError):
+            return self._validate_candidate_evidence(requirement_id, candidate_text,
+                analyser_factory=analyser_factory, retry=retry)
+
+    def _validate_candidate_evidence(self, requirement_id, candidate_text, *, analyser_factory=None, retry=False):
         """Trusted registration: only this fresh producer's receipt may be retained.
 
         No caller-supplied evidence path or digest is accepted. Exclusive slot and
@@ -973,6 +1142,21 @@ class DemoSession:
         slot_id = _hash(_canonical({"snapshot_identity": identity, "candidate_id": cid}))
         relative = f"candidate_evidence/{slot_id}"
         slot = candidate_evidence_path(self.workspace, relative)
+        if slot.exists():
+            from c1_requirement_quality.workflow_persistence import current_candidate_references, _read_candidate_reference
+            references = current_candidate_references(self.workspace, current.events, policy,
+                analyser_factory=factory, candidate_id=cid, allow_stale_models=True,
+                _verified_snapshot=(manifest, state))
+            if cid in references and references[cid][2]["completion_status"] == "completed":
+                raise FileExistsError("Candidate already has completed current validation")
+            registered = any(e["kind"] == "candidate_evidence_registered"
+                and e["snapshot_identity"] == identity
+                and _read_candidate_reference(self.workspace, e)["candidate_id"] == cid for e in current.events)
+            if not retry and not registered:
+                raise FileExistsError("Interrupted attempt retained; explicitly retry validation")
+            relative = "candidate_evidence/" + _hash(_canonical({"attempt": uuid.uuid4().hex,
+                "snapshot_identity": identity, "candidate_id": cid}))
+            slot = candidate_evidence_path(self.workspace, relative)
         slot.mkdir(parents=True, exist_ok=False)
         evidence = candidate_evidence_path(self.workspace, relative + "/evidence.json")
         digest = validate_candidate_run(current.current, current.source, requirement_id,

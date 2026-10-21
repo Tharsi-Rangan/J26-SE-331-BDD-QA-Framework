@@ -20,11 +20,11 @@ from test_grounded_review_intents import review
 _SYSTEM_CONNECT = socket.socket.connect
 
 
-def run_journey(coroutine):
+def run_journey(coroutine, *, connect=None):
     # Windows asyncio creates its internal socketpair using loopback TCP.
     # Construct that IPC pair before restoring the fixture's complete network
     # prohibition; no application operation runs while connect is restored.
-    with patch.object(socket.socket, "connect", _SYSTEM_CONNECT):
+    with patch.object(socket.socket, "connect", connect or _SYSTEM_CONNECT):
         loop = asyncio.new_event_loop()
     return asyncio.run(coroutine, loop_factory=lambda: loop)
 

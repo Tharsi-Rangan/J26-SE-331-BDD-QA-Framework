@@ -26,27 +26,11 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
+from c1_requirement_quality.analysis.quality_analyser import has_responsible_subject, has_independent_obligations
 
 # ---------------------------------------------------------------------------
 # Patterns – conservative, deliberately narrow
 # ---------------------------------------------------------------------------
-
-# An actor / responsible subject: a noun phrase that could carry an obligation.
-# Broadened beyond fact_extractor.py to cover non-system actors such as
-# "the operator", "the administrator", "the client", "the server", etc.
-_ACTOR_PATTERN = re.compile(
-    r"\bthe\s+\w+\b"           # "the system", "the user", "the client" …
-    r"|\busers?\b"             # bare "user" or "users"
-    r"|\badministrators?\b"
-    r"|\boperators?\b"
-    r"|\bclients?\b"
-    r"|\bservers?\b"
-    r"|\bmembers?\b"
-    r"|\bapplication\b"
-    r"|\bservice\b"
-    r"|\bsystem\b",            # bare "system" (e.g. "System shall …")
-    re.IGNORECASE,
-)
 
 # Obligation modal that signals a testable system behaviour.
 # "shall" and "must" are the only obligation-strength modals in IEEE 830 /
@@ -222,7 +206,7 @@ def evaluate_bdd_readiness(
     #    implicit subjects; we only flag complete absence of any
     #    subject-like noun phrase.
     # ------------------------------------------------------------------
-    if not _ACTOR_PATTERN.search(text):
+    if not has_responsible_subject(text):
         reasons.append({
             "criterion": "no_identifiable_actor",
             "explanation": (
@@ -232,6 +216,10 @@ def evaluate_bdd_readiness(
                 "clause."
             ),
         })
+
+    if has_independent_obligations(text):
+        reasons.append({"criterion": "independent_obligations",
+                        "explanation": "Resolve the clearly independent obligations into an atomic requirement before BDD promotion; preserve the source and requirement ID."})
 
     # ------------------------------------------------------------------
     # 6. Observable action or system behaviour

@@ -40,9 +40,36 @@ def verification_policy() -> dict[str, Any]:
                 "label_mapping": "contradiction-entailment-neutral-v1",
                 "confidence_threshold": None},
         "retrieval": "dense-srs-chunks-validated-scaled-cosine-full-precision-source-order-v3",
+        "quality": "responsible-subject-and-independent-obligations-v1",
     }
     return {"version": 1, "configuration": configuration,
             "sha256": sha256(_canonical(configuration))}
+
+
+def is_historical_policy(policy) -> bool:
+    """Recognize the audited pre-structural-check v2/v3 policies for display only."""
+    if not isinstance(policy, dict) or set(policy) != {"version", "configuration", "sha256"}:
+        return False
+    current = verification_policy()
+    if not isinstance(current.get("configuration"), dict):
+        return False
+    expected = current["configuration"].copy()
+    expected.pop("quality", None)
+    for retrieval in ("dense-srs-chunks-validated-scaled-cosine-v2",
+                      "dense-srs-chunks-validated-scaled-cosine-full-precision-source-order-v3"):
+        expected["retrieval"] = retrieval
+        if policy == {"version": 1, "configuration": expected,
+                      "sha256": sha256(_canonical(expected))}:
+            return True
+    return False
+
+
+class StaleCandidateValidationError(ValueError):
+    """Authentic retained evidence needs fresh validation, never authorization."""
+
+
+class HistoricalCandidatePolicyError(StaleCandidateValidationError):
+    """Known historical policy; preserve its receipt solely as audit evidence."""
 
 
 def compare_meaning(original: str, candidate: str) -> dict[str, Any]:
@@ -266,13 +293,21 @@ def load_candidate_validation(path: Path, input_path: Path, source: Path,
         raise ValueError("Candidate validation receipt mismatch")
     record = json.loads(raw.decode("utf-8"))
     text, binding = _context(input_path, source, requirement_id, candidate_text, top_k)
+    old_binding = record.get("binding", {})
+    if (record.get("validation_version") == 1 and record.get("candidate_text") == candidate_text
+            and isinstance(old_binding, dict)
+            and {k: v for k, v in old_binding.items() if k != "verification_policy"}
+                == {k: v for k, v in binding.items() if k != "verification_policy"}
+            and old_binding.get("verification_policy") != binding.get("verification_policy")
+            and is_historical_policy(old_binding.get("verification_policy"))):
+        raise HistoricalCandidatePolicyError("Candidate validation binding uses a historical policy; revalidation required")
     if (record.get("validation_version") != 1 or record.get("binding") != binding
             or record.get("candidate_text") != candidate_text):
         raise ValueError("Candidate validation binding mismatch")
     analyser = analyser_factory(text, top_k=top_k, use_spacy=False)
     try:
         if record.get("models") != analyser.model_provenance():
-            raise ValueError("Candidate validation model provenance mismatch")
+            raise StaleCandidateValidationError("Candidate validation model provenance mismatch; revalidation required")
     finally:
         analyser.release()
     if _context(input_path, source, requirement_id, candidate_text, top_k)[1] != binding:

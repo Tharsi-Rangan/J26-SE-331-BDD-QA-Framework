@@ -217,6 +217,32 @@ class Dashboard(BackScreen):
             self.app.exit()
 
 
+class DeleteSessionConfirmation(ModalScreen):
+    BINDINGS = [("escape", "cancel", "Cancel")]
+
+    def __init__(self, selected):
+        super().__init__()
+        self.selected = selected
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="dialog"):
+            yield Label("Delete saved session?", classes="title")
+            yield Static("Delete this session's owned analysis, decisions and artifacts?\n"
+                         + str(self.selected) + "\nThe original external SRS and other sessions are preserved.", markup=False)
+            with Horizontal(classes="buttons"):
+                yield Button("Cancel", id="cancel", variant="primary")
+                yield Button("Delete", id="confirm-delete", variant="error")
+
+    def on_mount(self):
+        self.query_one("#cancel", Button).focus()
+
+    def action_cancel(self):
+        self.dismiss(False)
+
+    def on_button_pressed(self, event):
+        self.dismiss(event.button.id == "confirm-delete")
+
+
 class SessionsScreen(BackScreen):
     def __init__(self, *, results_only=False):
         super().__init__()
@@ -227,11 +253,19 @@ class SessionsScreen(BackScreen):
         yield Header()
         yield Label("Previous sessions · saved decisions are verified on open", classes="title")
         yield OptionList(id="sessions")
+        yield Button("Inspect retained history", id="inspect-session")
+        yield Button("Delete selected session…", id="delete-session", variant="error")
         yield Static("", id="session-error", markup=False)
         yield Footer()
 
     def on_mount(self):
+        self.refresh_sessions()
+
+    def refresh_sessions(self):
         options = self.query_one(OptionList)
+        options.clear_options()
+        self.paths = []
+        self.query_one("#session-error", Static).update("")
         for path in sorted(self.app.root.glob("session-*/session.json"), key=lambda p: p.stat().st_mtime, reverse=True):
             try:
                 meta = json.loads(path.read_text(encoding="utf-8"))
@@ -245,6 +279,41 @@ class SessionsScreen(BackScreen):
         else:
             options.highlighted = 0
         options.focus()
+
+    def on_button_pressed(self, event):
+        if event.button.id not in {"delete-session", "inspect-session"}:
+            return
+        index = self.query_one(OptionList).highlighted
+        if index is None or not 0 <= index < len(self.paths):
+            return
+        selected = self.paths[index]
+        if event.button.id == "inspect-session":
+            try:
+                from .demo_workflow import inspect_saved_history
+                history = inspect_saved_history(selected)
+                text = ("HISTORY INSPECTION ONLY — no current validation or publication authorization.\n"
+                    "Old approvals and readiness below are historical records.\n"
+                    "For a published older-policy session, start a new SRS analysis using this retained source:\n"
+                    + str(history["source"]) + "\nThe previous session remains unchanged.\n\n")
+                text += json.dumps({"artifact": history["artifact"], "events": history["events"]},
+                                   indent=2, ensure_ascii=False)
+                return self.app.push_screen(Details("Retained session history", text))
+            except Exception as error:
+                self.query_one("#session-error", Static).update("History verification stopped; files preserved: " + str(error))
+                return
+        def remove(confirmed):
+            if not confirmed:
+                return
+            try:
+                from .demo_workflow import delete_saved_session
+                active = [screen.session.workspace for screen in self.app.screen_stack
+                          if isinstance(screen, SessionScreen)]
+                delete_saved_session(self.app.root, selected.name, confirmed=True, active_workspaces=active)
+                self.refresh_sessions()
+                self.notify("Deleted selected session: " + selected.name)
+            except Exception as error:
+                self.query_one("#session-error", Static).update("Deletion stopped: " + str(error))
+        self.app.push_screen(DeleteSessionConfirmation(selected), remove)
 
     def on_option_list_option_selected(self, event):
         try:
@@ -386,7 +455,8 @@ class SessionScreen(BackScreen):
         "Write manual rewrite", "Review consistency comparisons", "Approve selected requirement",
         "Accept original without rewriting", "Escalate / resolve escalation", "Publish approved requirements",
         "Export DOCX, C2 JSON and reports", "Suggest clarification questions (Groq)",
-        "Generate 2–3 rewrite proposals (Groq)", "Save and return to dashboard"]
+        "Generate 2–3 rewrite proposals (Groq)", "Save and return to dashboard",
+        "Retry / revalidate selected candidate (offline)"]
 
     def __init__(self, session, *, results_only=False):
         super().__init__()
@@ -409,6 +479,8 @@ class SessionScreen(BackScreen):
         yield Footer()
 
     def on_mount(self):
+        self._view_lock = _session_lock(self.session.workspace, name=".view-" + uuid.uuid4().hex + ".lock")
+        self._view_lock.__enter__()
         table = self.query_one(DataTable)
         table.add_columns("Requirement", "Tier", "Decision", "Ready")
         self.load_view()
@@ -421,6 +493,10 @@ class SessionScreen(BackScreen):
                 "label": "Recovery action", "options": [("Verify and adopt already published output", "adopt"),
                     ("Cancel pending operation, retain all files", "cancel")]}],
                 explanation="No API request, inference or decision is replayed. Adoption requires a verified prepared child."), recover)
+
+    def on_unmount(self):
+        if hasattr(self, "_view_lock"):
+            self._view_lock.__exit__(None, None, None)
 
     def load_view(self):
         self.data, self.source_text, self.manifest, self.state = self.session.review_read()
@@ -442,7 +518,8 @@ class SessionScreen(BackScreen):
             f"Pending clarifications: {unresolved} · current approval intents: {approved} · published BDD-ready: {ready}/{len(rows)}\n"
             f"Unresolved comparisons: {len(comparisons)} · confirmed conflicts: {len(conflicts)} · accepted decisions: {accepted}\n"
             f"Export readiness: {'complete authenticated snapshot' if ready == len(rows) else 'inspection / partial handoff; incomplete rows stay non-ready'}\n"
-            f"Saved: {self.session.workspace}" + (" · RESULTS VIEW" if self.results_only else ""))
+            f"Saved: {self.session.workspace}" + (" · RESULTS VIEW" if self.results_only else "")
+            + ("\nHistorical reviews retained: old policy approvals are audit-only. Any new approval requires current-policy candidate validation." if self.session.historical_review else ""))
         self.filter_rows(self.query_one("#search", Input).value)
 
     def on_resize(self, event):
@@ -506,7 +583,7 @@ class SessionScreen(BackScreen):
             [self.evidence, self.offline_questions, self.answer, self.offline_candidates,
              self.candidates, self.manual, self.consistency, self.approve, self.original,
              self.escalation, self.publish, self.export, self.cloud_questions,
-             self.cloud_candidates, self.action_pause][index]()
+             self.cloud_candidates, self.action_pause, self.retry_validation][index]()
         except Exception as error:
             self.query_one("#operation-status", Static).update("Action stopped; saved work retained: " + str(error))
 
@@ -649,6 +726,18 @@ class SessionScreen(BackScreen):
                 details=json.dumps(assessment, indent=2, ensure_ascii=False),
                 allow_save=assessment.get("approval_eligible", True)), confirm)
         self.perform(preview, show)
+
+    def retry_validation(self):
+        record = self.state["requirements"][self.rid]
+        selected = record["candidates"].get(record["selected_candidate_id"])
+        if not selected:
+            return self.notify("Select a candidate or the original requirement first.")
+        rid, text = self.rid, selected["text"]
+        def validate(session):
+            session.validate_candidate_evidence(rid, text, retry=True)
+            return session.approval_assessment(rid)
+        self.perform(validate, lambda result: self.app.push_screen(
+            Details("Current candidate validation", assessment_text(result))))
 
     def original(self):
         rid = self.rid
