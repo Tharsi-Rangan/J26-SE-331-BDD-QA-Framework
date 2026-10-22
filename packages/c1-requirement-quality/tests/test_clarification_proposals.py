@@ -35,6 +35,12 @@ def prohibit_network(monkeypatch):
 
 @pytest.fixture
 def transport(monkeypatch):
+    from c1_requirement_quality import privacy
+    from c1_requirement_quality.qwen_provider import HybridQwenBackend
+    # Injected transport protocol test; full disclosure-policy cases live in test_qwen_privacy.
+    monkeypatch.setattr(privacy, "require_masked_dispatch", lambda: None)
+    monkeypatch.setattr(HybridQwenBackend, "from_environment", classmethod(
+        lambda cls, manifest, consent, **kwargs: GroqGeneratorBackend.from_environment()))
     state = {"calls": [], "transform": lambda p: p, "error": None}
     class Response(io.BytesIO):
         status = 200
@@ -199,7 +205,7 @@ def test_kinmail_mocked_questions_only(tmp_path, transport):
     assert len(report["proposals"]) == len(transport["calls"]) == 2
     assert all(p["proposal"]["proposed_rewrite"] is None for p in report["proposals"])
     assert all(p.read_bytes() == value for p, value in before.items())
-    assert all(len(p["request"]["sent_context"]["advisory_context"]) == 3 for p in report["proposals"])
+    assert all(len(p["request"]["local_validation_context"]["advisory_context"]) == 3 for p in report["proposals"])
 
 
 def test_only_active_human_answers_are_sent(tmp_path, transport):

@@ -126,9 +126,11 @@ def test_manual_question_requires_text_confirmation_and_cancellation_changes_not
         async with app.run_test(size=(120, 46)) as pilot:
             owner = app.screen
             owner.results_only = True
-            await choose(pilot, owner, SessionScreen.ACTIONS.index("Add clarification question manually"))
+            owner.show_requirement()
+            assert SessionScreen.ACTIONS.index("Add clarification question manually") not in owner.available_action_indices()
             assert app.screen is owner and not owner.session.events
             owner.results_only = False
+            owner.show_requirement()
             await choose(pilot, owner, SessionScreen.ACTIONS.index("Add clarification question manually"))
             await submit(app, pilot, {"question": "   ", "reviewer": "synthetic-reviewer"}, confirm=False)
             assert isinstance(app.screen, ReviewForm)

@@ -11,7 +11,7 @@ from unittest.mock import patch
 import pytest
 
 pytest.importorskip("textual")
-from textual.widgets import Checkbox, Input, OptionList, Select, Static, TextArea
+from textual.widgets import Checkbox, Input, OptionList, Select, SelectionList, Static, TextArea
 from c1_requirement_quality.tui import C1App, Dashboard, Details, ImportScreen, ReviewForm, SessionScreen
 from c1_requirement_quality.demo_workflow import DemoSession
 from test_candidate_validation import context
@@ -30,11 +30,17 @@ def run_journey(coroutine, *, connect=None):
 
 
 async def choose(pilot, screen, index):
+    # Commands have stable semantic IDs; visible positions now follow the step.
+    if screen.rid and screen.action_handlers()[index] == screen.next_review_action(screen.rid)[1]:
+        screen.query_one("#continue-review").focus()
+        await pilot.press("enter")
+        await pilot.pause()
+        return
     if screen.query("#advanced"):
         screen.query_one("#advanced").collapsed = False
         await pilot.pause()
     menu = screen.query_one("#actions", OptionList)
-    menu.highlighted = index
+    menu.highlighted = menu.get_option_index(str(index))
     menu.focus()
     await pilot.press("enter")
     await pilot.pause()
@@ -48,6 +54,10 @@ async def submit(app, pilot, values, *, confirm=True):
         widget = form.query_one("#" + key)
         if isinstance(widget, TextArea):
             widget.load_text(value)
+        elif isinstance(widget, SelectionList):
+            widget.deselect_all()
+            for selected in value:
+                widget.select(selected)
         elif isinstance(widget, Select) and value == "":
             widget.clear()
         else:
@@ -170,7 +180,7 @@ def test_selectable_human_answer_generation_approval_export_resume(review, tmp_p
             assert screen.session.approval_intents()[-1]["active"]
             await choose(pilot, screen, 10)
             await submit(app, pilot, {"reviewer": "synthetic-reviewer"})
-            assert screen.session.read()[0]["requirements"][0]["bdd_ready"]
+            assert screen.session.read()[0]["requirements"][0]["bdd_ready"], screen.query_one("#operation-status", Static).content
             await choose(pilot, screen, 11)
             await submit(app, pilot, {"destination": str(export), "format": "all"})
             assert isinstance(app.screen, Details)
@@ -322,6 +332,13 @@ def test_import_progress_uses_actual_stage_events_with_injected_models(context, 
             assert all(state == "completed" for state in app.screen.states.values()), (
                 app.screen.states, str(app.screen.query_one("#analysis-result", Static).render()))
             await pilot.click("#open-review")
+            from c1_requirement_quality.tui import QualitySummaryScreen
+            assert isinstance(app.screen, QualitySummaryScreen)
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.click("#start-guided-review")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
             assert isinstance(app.screen, SessionScreen)
             assert app.screen.session.initial_ml_predictions()
             await pilot.press("ctrl+s", "down", "enter")
@@ -346,7 +363,7 @@ def test_api_failure_retains_review_and_reports_no_success(review, tmp_path):
         async with app.run_test(size=(100, 38)) as pilot:
             screen = app.screen
             await choose(pilot, screen, 13)
-            await submit(app, pilot, {})
+            await submit(app, pilot, {"recipients": ["groq"], "reviewer": "synthetic-external-reviewer"})
             assert isinstance(app.screen, SessionScreen)
             assert "timeout" in str(screen.query_one("#operation-status", Static).render())
     run_journey(journey())

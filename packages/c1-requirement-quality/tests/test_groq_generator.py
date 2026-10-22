@@ -33,6 +33,10 @@ def no_live_network(monkeypatch):
 
 @pytest.fixture
 def transport(monkeypatch):
+    # Transport protocol tests run within a synthetic disclosure permit.
+    # End-to-end privacy tests separately prove the default transport is closed.
+    from c1_requirement_quality import privacy
+    monkeypatch.setattr(privacy, "require_masked_dispatch", lambda: None)
     state = {"calls": [], "body": envelope(), "error": None}
     class Response(io.BytesIO):
         status = 200
@@ -158,9 +162,9 @@ def test_cli_opt_in_and_error_sanitization(tmp_path, monkeypatch, capsys):
     args = ['generate-candidates', '--in', 'input.json', '--srs', 'source.md', '--out', str(tmp_path / 'out.json')]
     assert build_parser().parse_args(args).backend == 'deterministic'
     assert build_parser().parse_args(args + ['--backend', 'groq']).backend == 'groq'
-    monkeypatch.setattr(GroqGeneratorBackend, 'from_environment', classmethod(lambda cls: (_ for _ in ()).throw(GroqGenerationError('Groq HTTP 403'))))
+    monkeypatch.setattr(GroqGeneratorBackend, 'from_environment', classmethod(lambda cls: pytest.fail('Source must be verified before provider setup')))
     assert main(args + ['--backend', 'groq']) == 1
-    assert '403' in capsys.readouterr().err
+    assert 'Source integrity' in capsys.readouterr().err
     assert not (tmp_path / 'out.json').exists()
 
 
@@ -170,9 +174,12 @@ def test_mocked_live_cli_path_publishes_only_sidecar(tmp_path, transport, monkey
     before = {p: p.read_bytes() for p in path.parent.rglob('*') if p.is_file()}
     backend = GroqGeneratorBackend(KEY, MODEL)
     monkeypatch.setattr(GroqGeneratorBackend, 'from_environment', classmethod(lambda cls: backend))
+    from c1_requirement_quality.qwen_provider import HybridQwenBackend
+    # Synthetic protocol fixture; privacy enforcement has its own end-to-end tests.
+    monkeypatch.setattr(HybridQwenBackend, 'from_environment', classmethod(lambda cls, *args, **kwargs: backend))
     output = tmp_path / 'cloud-suggestions.json'
     assert main(['generate-candidates', '--in', str(path), '--srs', str(source),
-                 '--out', str(output), '--backend', 'groq']) == 0
+                 '--out', str(output), '--backend', 'groq', '--consent-to', 'groq']) == 0
     report = json.loads(output.read_text())
     assert report['generator']['backend'] == 'GroqGeneratorBackend'
     assert report['generator']['baseline_type'] == 'API LLM proposal generator'

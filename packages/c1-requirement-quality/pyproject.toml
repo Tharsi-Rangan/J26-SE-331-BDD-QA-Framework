@@ -20,6 +20,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 tui = ["textual>=8.2.8,<9"]
+privacy = ["presidio-analyzer>=2.2,<3", "spacy>=3.7,<4"]
 rag = [
   "sentence-transformers>=3.0",
   "spacy>=3.7",

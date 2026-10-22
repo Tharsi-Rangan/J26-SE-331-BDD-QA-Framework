@@ -9,13 +9,13 @@ from pathlib import Path
 from c1_requirement_quality.source_integrity import sha256
 
 
-def export_refined_srs(session, out: Path, *, include_handoff: bool = False, formats=None):
+def export_refined_srs(session, out: Path, *, include_handoff: bool = False, formats=None, gold_path=None):
     """Create a fresh DOCX/report bundle. Unpublished drafts remain original text."""
     from docx import Document
     from c1_requirement_quality.demo_workflow import DemoSession
-    enabled = set(formats) if formats is not None else ({"docx", "quality", "json", "decisions", "traceability"}
-        if include_handoff else {"docx", "quality"})
-    if not enabled or enabled - {"docx", "quality", "json", "decisions", "traceability"}:
+    enabled = set(formats) if formats is not None else ({"docx", "html", "quality", "json", "decisions", "traceability"}
+        if include_handoff else {"docx", "html", "quality"})
+    if not enabled or enabled - {"docx", "html", "quality", "json", "decisions", "traceability"}:
         raise ValueError("Select supported nonempty export formats")
     session = DemoSession(session.workspace, analyser_factory=getattr(session, "_analyser_factory", None))
     if out.exists():
@@ -55,11 +55,13 @@ def export_refined_srs(session, out: Path, *, include_handoff: bool = False, for
     approved_unpublished = {event["action"]["requirement_id"] for event in active_intents}
     from c1_requirement_quality.consistency_review import review_focus
     from c1_requirement_quality.validation_lifecycle import clarification_resolution
-    cases = [{"pair_id": p["pair_id"], "requirement_ids": p["requirement_ids"],
+    all_pairs = session.consistency_pairs(gate_policy=True)
+    pair_summaries = [{"pair_id": p["pair_id"], "requirement_ids": p["requirement_ids"],
               "label": review_focus(p)[1], "rationale": review_focus(p)[2], "decision": p["decision"],
               "deterministic_result": p["current_deterministic"]["classification"], "decision_effect": "none"}
-             for p in session.consistency_pairs(gate_policy=True)
-             if review_focus(p)[0] < 3 and p["decision"] in {"unresolved", "conflict_confirmed"}]
+             for p in all_pairs]
+    cases = [item for item, pair in zip(pair_summaries, all_pairs)
+             if review_focus(pair)[0] < 3 and pair["decision"] in {"unresolved", "conflict_confirmed"}]
     case_ids = {rid for case in cases for rid in case["requirement_ids"]}
     rows = []
     before = Counter()
@@ -82,6 +84,28 @@ def export_refined_srs(session, out: Path, *, include_handoff: bool = False, for
             "approved_unpublished" if rid in approved_unpublished else "rejected" if status == "rejected" else
             "clarification_pending" if unresolved or pending["clarification_requested"] else
             "consistency_pending" if rid in case_ids else "verification_blocked")
+        candidate_review = copy_candidates(pending["candidates"])
+        if candidate_review and manifest.get("rag_policy"):
+            preview = session.review_recommendation(rid)
+            eligible = {c["candidate_id"]: c for c in preview["candidates"]}
+            blocked = {c["candidate_id"]: c for c in preview["blocked"]}
+            for candidate in candidate_review:
+                cid = candidate["candidate_id"]
+                try:
+                    receipt = session.candidate_validation_status(rid, cid)
+                except (ValueError, OSError, RuntimeError):
+                    receipt = {"state": "UNVERIFIED", "reason": "Current receipt could not be authenticated"}
+                checked = eligible.get(cid, blocked.get(cid, {})).get("assessment", {})
+                candidate.update(approval_eligible=cid in eligible,
+                    validation_state=receipt["state"], validation_verdict=receipt.get("verdict", "not assessed"),
+                    rule_check=checked.get("evaluation", {}).get("quality_check", "not assessed"),
+                    grounding_check=checked.get("evaluation", {}).get("grounding", {}).get("status", "not assessed"),
+                    consistency_check=checked.get("consistency", {}).get("status", "not assessed"),
+                    bdd_check=checked.get("validation", {}).get("checks", {}).get("bdd_readiness", "not assessed"),
+                    meaning_status=checked.get("evaluation", {}).get("grounding", {}).get("meaning_preservation", {}).get("status", "not established"),
+                    blocker=blocked.get(cid, {}).get("reason") or receipt.get("reason") or ("Rejected by reviewer" if candidate["review_status"] == "REJECTED" else None))
+            if workflow_status == "verification_blocked" and eligible:
+                workflow_status = "selected" if pending["selected_candidate_id"] in eligible else "eligible_unselected"
         rows.append({"requirement_id": rid, "source_location": row.get("source"),
             "source_document_item": next((item.doc_item_number for item in source_items
                 if item.raw_text == row["original_text"] and item.to_source_dict() == row.get("source")), None),
@@ -90,7 +114,10 @@ def export_refined_srs(session, out: Path, *, include_handoff: bool = False, for
             "unresolved_questions": unresolved,
             "tier": row["tier"] if approved else baseline.get("tier", row["tier"]),
             "defects": display_defects, "original_defects": baseline["defects"],
-            "candidate_review": copy_candidates(pending["candidates"]),
+            "original_tier": baseline["tier"], "original_grounding": baseline["grounding"],
+            "original_consistency": baseline["consistency"],
+            "candidate_review": candidate_review,
+            "review_selected_candidate_id": pending["selected_candidate_id"], "active_approval": rid in approved_unpublished,
             "grounding": row["grounding"] if approved else baseline.get("grounding") or row["grounding"],
             "consistency": row["consistency"] if approved else baseline.get("consistency") or row["consistency"],
             "validation": row["validation"],
@@ -117,8 +144,27 @@ def export_refined_srs(session, out: Path, *, include_handoff: bool = False, for
     report["initial_rag_diagnostics"] = initial_rag
     report["summary"]["workflow_statuses"] = dict(Counter(r["workflow_status"] for r in rows))
     report["consistency_review_cases"] = cases
+    report["consistency_pairs"] = pair_summaries
+    report["evaluation_notice"] = "Accuracy metrics not available — no independent ground truth supplied."
+    report["observations"] = {"runtime_seconds": None, "runtime_status": "Not recorded for this complete run",
+        "human_review_events": sum(e["kind"] in {"refinement_review", "approval_intent"}
+            and not e.get("reviewer", "system:").startswith("system:") for e in session.events),
+        "confirmed_answers": sum(a.get("confirmed") is True for r in rows for a in r["clarifications"]["answers"]),
+        "approval_intents": len(active_intents), "published_requirements": sum(r["bdd_ready"] for r in rows)}
+    from c1_requirement_quality.evaluation import evaluate_report, _loads
+    gold_raw = Path(gold_path).read_bytes() if gold_path else None
+    report["evaluation"] = evaluate_report(report, _loads(gold_raw) if gold_raw is not None else None)
+    if gold_raw is not None:
+        report["evaluation"]["gold_sha256"] = sha256(gold_raw)
+    report["evaluation_notice"] = report["evaluation"]["notice"]
     report["approved_unpublished_intents"] = active_intents
     intent_ids = state.get("rag_publication", {}).get("approval_intent_sha256s", [])
+    active_hashes = {e["sha256"] for e in active_intents}
+    report["approval_history"] = [{"requirement_id": e["action"]["requirement_id"],
+        "candidate_id": e["action"].get("selected_candidate_id"), "reviewer": e["reviewer"],
+        "recorded_at": e["recorded_at"], "sha256": e["sha256"],
+        "state": "published" if e["sha256"] in intent_ids else "active unpublished" if e["sha256"] in active_hashes else "historical"}
+        for e in session.events if e["kind"] == "approval_intent"]
     report["published_candidate_checks"] = [e["eligibility"] for e in session.events
         if e["kind"] == "approval_intent" and e["sha256"] in intent_ids]
     if session.meta.get("mandatory_ml"):
@@ -163,6 +209,9 @@ def export_refined_srs(session, out: Path, *, include_handoff: bool = False, for
             "Quality issues: " + json.dumps(row["defects"], ensure_ascii=False),
             "Clarifications: " + json.dumps(row["clarifications"], ensure_ascii=False), ""])
     names = []
+    if gold_path:
+        (stage / "evaluation_report.json").write_text(json.dumps(report["evaluation"], indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+        names.append("evaluation_report.json")
     if "docx" in enabled:
         document.save(stage / "refined_srs.docx")
         names.append("refined_srs.docx")
@@ -201,6 +250,10 @@ def export_refined_srs(session, out: Path, *, include_handoff: bool = False, for
                 continue
             (stage / name).write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             names.append(name)
+    if "html" in enabled:
+        from c1_requirement_quality.html_report import render_html
+        names.append("index.html")
+        (stage / "index.html").write_text(render_html(report, names), encoding="utf-8")
     latest, _, current_manifest, current_state = session.read()
     if latest != data or current_manifest != manifest or current_state != state or session.review_read()[3] != draft:
         raise ValueError("Snapshot or review changed during export; staged files retained")

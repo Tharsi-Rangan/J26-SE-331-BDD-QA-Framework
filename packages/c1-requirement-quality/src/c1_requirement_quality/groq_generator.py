@@ -20,6 +20,9 @@ from dotenv import dotenv_values
 
 class GroqGenerationError(RuntimeError):
     """Sanitized provider/configuration/proposal failure safe at the CLI boundary."""
+    def __init__(self, message, *, recoverable=False):
+        super().__init__(message)
+        self.recoverable = recoverable
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -90,6 +93,9 @@ class GroqGeneratorBackend:
         return self._request_json(request)
 
     def _request_json(self, request):
+        if request.get_method() == "POST":
+            from .privacy import require_masked_dispatch
+            require_masked_dispatch()
         try:
             opener = urllib.request.build_opener(_NoRedirect())
             with opener.open(request, timeout=self.timeout) as response:
@@ -106,11 +112,12 @@ class GroqGeneratorBackend:
             # Provider bodies/exception text can echo requests or credentials.
             status = err.code if isinstance(err.code, int) else "unknown"
             err.close()
-            raise GroqGenerationError(f"Groq HTTP {status}; generation stopped without retry") from None
+            raise GroqGenerationError(f"Groq HTTP {status}; generation stopped without retry",
+                                      recoverable=status in {408, 429, 500, 502, 503, 504}) from None
         except GroqGenerationError:
             raise
         except (TimeoutError, urllib.error.URLError, OSError):
-            raise GroqGenerationError("Groq timeout or network failure; generation stopped without retry") from None
+            raise GroqGenerationError("Groq timeout or network failure; generation stopped without retry", recoverable=True) from None
         except Exception:
             raise GroqGenerationError("Groq returned an unreadable response") from None
 
@@ -121,9 +128,10 @@ class GroqGeneratorBackend:
                      "User-Agent": "c1-requirement-quality/0.1", "Accept": "application/json"})
         response = self._request_json(request)
         models = response.get("data")
-        if (not isinstance(models, list) or not any(isinstance(m, dict)
-                and m.get("id") == self.model and m.get("active", True) is True for m in models)):
-            raise GroqGenerationError("The configured Groq model is unavailable; no substitution made")
+        if not isinstance(models, list):
+            raise GroqGenerationError("Groq returned an invalid model availability response")
+        if not any(isinstance(m, dict) and m.get("id") == self.model and m.get("active", True) is True for m in models):
+            raise GroqGenerationError("The configured Groq model is unavailable; no substitution made", recoverable=True)
 
     def generate_multiple(self, requirement_text, defects, evidence_chunks, clarification_answers,
                           *, max_candidates=3):

@@ -222,14 +222,15 @@ def _extract_requirement_blockers(row: dict[str, Any], record: dict[str, Any] | 
     return blockers
 
 
-def _categorize_consistency_pairs(session: DemoSession, rows: list[dict[str, Any]], state: dict[str, Any]):
+def _categorize_consistency_pairs(session: DemoSession, rows: list[dict[str, Any]], state: dict[str, Any], *, pairs=None):
     """Distinguish confirmed deterministic conflicts from unresolved/unassessed comparisons."""
-    pairs = session.consistency_pairs(gate_policy=True)
+    if pairs is None:
+        pairs = session.consistency_pairs(gate_policy=True)
     resolutions = {}
     context = context_from_state(state)
     records = state.get("requirements", {})
-    for r in rows:
-        c_res = assess(r["requirement_id"], rows, records, context)
+    from .effective_consistency import assess_all
+    for c_res in assess_all(rows, records, context).values():
         resolutions.update({p["pair_id"]: p["resolution"] for p in c_res.get("effective_review", {}).get("pairs", [])})
 
     confirmed_conflicts = []
@@ -1112,8 +1113,10 @@ class Wizard:
         backend = self.groq_backend
         if backend is None:
             try:
-                from c1_requirement_quality.groq_generator import GroqGeneratorBackend
-                backend = GroqGeneratorBackend.from_environment()
+                from c1_requirement_quality.qwen_provider import HybridQwenBackend, ExternalConsent
+                manifest = session.read()[2]
+                backend = HybridQwenBackend.from_environment(manifest, ExternalConsent(
+                    manifest["sha256"], frozenset({"groq"}), True, "questions"))
             except Exception as err:
                 self.tell(f"Groq configuration unavailable: {err}")
                 return
@@ -1337,8 +1340,10 @@ class Wizard:
         backend = self.groq_backend
         if backend is None:
             try:
-                from c1_requirement_quality.groq_generator import GroqGeneratorBackend
-                backend = GroqGeneratorBackend.from_environment()
+                from c1_requirement_quality.qwen_provider import HybridQwenBackend, ExternalConsent
+                manifest = session.read()[2]
+                backend = HybridQwenBackend.from_environment(manifest, ExternalConsent(
+                    manifest["sha256"], frozenset({"groq"}), True, "rewrites"))
             except Exception as err:
                 self.tell(f"Groq configuration unavailable: {err}")
                 return []

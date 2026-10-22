@@ -15,34 +15,41 @@ ModalScreen { align: center middle; background: $background 70%; }
 Button { margin: 0 1; }
 #summary { padding: 1 2; background: $primary-background; height: auto; }
 #summary-scroll { height: auto; max-height: 7; }
-#session-tools { layout: grid; grid-size: 4; grid-columns: 1fr 1fr 1fr 1fr; height: 3; }
+#session-tools { layout: grid; grid-size: 2; grid-columns: 1fr 1fr; height: 3; }
 #session-tools Button { width: 1fr; min-width: 0; margin: 0; }
-.narrow #session-tools { grid-size: 2; grid-columns: 1fr 1fr; height: 6; }
-#review-layout { height: 1fr; }
+#review-layout { height: 1fr; overflow-y: auto; }
 #requirement-list { width: 42%; min-width: 28; border-right: solid $primary; }
+#queue-filters { height: 3; }
+#queue-filters Select { width: 1fr; }
 #requirement-details { width: 1fr; }
 #requirements { height: 1fr; }
 #requirement-text { padding: 1 2; }
+#tier-flow { height: auto; padding: 1 2; color: $primary; text-style: bold; }
 #details-scroll { height: 1fr; }
-#actions { height: 12; border-top: solid $primary; }
+#actions { height: auto; max-height: 9; border-top: solid $primary; }
 #advanced { height: auto; padding: 0; }
 #guided-buttons { height: auto; min-height: 3; }
+#guided-buttons Button { width: 1fr; min-width: 0; margin: 0; }
 #review-guidance { height: auto; padding: 0 1; color: $accent; }
 #recommendation { height: auto; padding: 1 2; }
 #operation-status, #analysis-result { height: auto; padding: 1 2; color: $warning; }
 #stages { height: auto; padding: 1 2; }
 #analysis-details { height: 1fr; }
+#operation-progress, #summary-progress { height: 1; margin: 0 1; }
+#quality-summary { height: auto; padding: 1 2; }
 #analysis-current { height: auto; padding: 1 2; text-style: bold; }
 #preview-text { padding: 1 2; }
 #form-error { color: $error; height: auto; }
 .narrow #review-layout { layout: vertical; }
-.narrow #requirement-list { width: 100%; height: 12; }
-.narrow #requirement-details { width: 100%; height: 1fr; }
+.narrow #requirement-list { width: 100%; height: 10; min-height: 10; border-right: none; }
+.narrow #requirement-details { width: 100%; height: 1fr; min-height: 16; }
 .short #summary-scroll { max-height: 3; }
-.short #requirement-list { height: 8; }
 .short #review-guidance { max-height: 2; overflow-y: auto; }
 .short #operation-status { max-height: 2; overflow-y: auto; }
 .pair-comparison { height: auto; }
 .pair-comparison Static { width: 1fr; height: auto; padding: 1; border: round $primary; }
 .compact .pair-comparison { layout: vertical; }
 .compact .pair-comparison Static { width: 100%; }
+.compact #dialog { width: 98%; height: 96%; padding: 0 1; }
+.compact #dialog .buttons { layout: grid; grid-size: 3; grid-columns: 1fr 1fr 1fr; }
+.compact #dialog .buttons Button { min-width: 0; width: 1fr; margin: 0; padding: 0; }

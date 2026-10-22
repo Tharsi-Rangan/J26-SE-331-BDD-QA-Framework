@@ -1,5 +1,12 @@
 # Guided review implementation checkpoint — 21 October 2026
 
+Later UI follow-up: [tier-guided review, contextual buttons and export error diagnosis](tier-guided-review-ui-20261021.md).
+
+22 October follow-up: [review responsiveness and the saved CampusCare Tier 2 diagnosis](review-responsiveness-20261022.md).
+
+Expanded workflow, provider privacy, standalone reporting and independent evaluation:
+[production workflow verification, 22 October](production-workflow-20261022.md).
+
 Baseline: `bc23a78` (`feat(c1): checkpoint guided refinement and Windows path fixes`).
 These additions are uncommitted. Existing import, seven-stage analysis, journal,
 source sealing, local models, candidate receipts, approval, publication and C2

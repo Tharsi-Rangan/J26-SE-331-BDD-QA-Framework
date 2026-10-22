@@ -754,7 +754,7 @@ class DemoSession:
                 else:
                     reasons = [r["explanation"] for r in checked["validation"]["bdd_readiness"]["reasons"]]
                     blocked.append({"candidate_id": cid, "text": candidate["text"],
-                        "reason": "; ".join(reasons) or checked["tier"]["explanation"]})
+                        "reason": "; ".join(reasons) or checked["tier"]["explanation"], "assessment": checked})
             except (ValueError, OSError, RuntimeError) as error:
                 reason = str(error)
                 try:
@@ -983,6 +983,8 @@ class DemoSession:
         _write(self.workspace / "sidecars" / ("local-preparation-start-" + token + ".json"),
                {"scope": "local_processing_only", "requirement_ids": [r["requirement_id"] for r in rows[:limit]]})
         outcomes = []
+        from c1_requirement_quality.preparation import preparation_plan
+        pairs = self.consistency_pairs(gate_policy=True)
         for index, row in enumerate(rows[:limit], 1):
             rid = row["requirement_id"]
             if progress:
@@ -992,24 +994,31 @@ class DemoSession:
             if rid in published_ids | approved_ids:
                 outcomes.append({"requirement_id": rid, "status": "published" if rid in published_ids else "approved"})
                 continue
-            if record["escalation_active"] or record["clarification_requested"] or clarification_resolution(record, row["original_text"], [])["unresolved_questions"]:
-                outcomes.append({"requirement_id": rid, "status": "human_review_required"})
+            plan = preparation_plan(row, record, pairs)
+            if plan["mode"] in {"conflict", "await_answer"}:
+                outcomes.append({"requirement_id": rid, "status": "human_review_required", "plan": plan})
                 continue
             try:
                 if not record["candidates"]:
-                    if row["defects"] and not record["answers"]:
-                        self.triage_review_questions(rid)
-                    elif not row["defects"]:
-                        proposal = {"text": row["original_text"], "strategy": "preserve_original",
+                    if plan["mode"] == "evidence_first":
+                        triage = self.triage_review_questions(rid)
+                        current_record = self.review_read()[3]["requirements"][rid]
+                        if (not triage.get("source_fact_verified") and not triage.get("verification_incomplete")
+                                and not current_record["questions"] and "manage" in row["original_text"].lower()):
+                            self.review_action({"requirement_id": rid, "clarification_questions": [
+                                "Which specific operations does this requirement authorize? Confirm the intended operation scope."]},
+                                "system:evidence-first-review", True)
+                    elif plan["mode"] in {"preserve_original", "wording"}:
+                        proposal = plan.get("proposal") or {"text": row["original_text"], "strategy": "preserve_original",
                                     "source_evidence": {"source": "original_srs", "text": row["original_text"]}}
                         self.review_action({"requirement_id": rid, "candidate_proposals": [proposal]}, "system:local-preparation", True)
-                        self.validate_candidate_evidence(rid, row["original_text"])
+                        self.validate_candidate_evidence(rid, proposal["text"])
                     else:
                         self.generate_review_candidates([rid])
                 recommendation = self.review_recommendation(rid)
                 outcomes.append({"requirement_id": rid,
                     "status": "eligible" if recommendation["recommended_candidate_id"] else "review_required",
-                    "recommendation": recommendation})
+                    "recommendation": recommendation, "plan": plan})
             except (ValueError, OSError, RuntimeError) as error:
                 # The original failure and any retained proposal/receipt remain.
                 # Subsequent items still have to pass all normal integrity checks.
@@ -1066,7 +1075,9 @@ class DemoSession:
         if fresh._review_basis(fresh.review_read()[3]) != basis:
             raise ValueError("Review basis changed during clarification generation")
         _write(self.workspace / "sidecars" / ("review-clarifications-" + uuid.uuid4().hex + ".json"),
-               {"untrusted_proposal": validated, "sent_context": context,
+               {"untrusted_proposal": validated, "local_validation_context": context,
+                "disclosure_sha256": getattr(backend, "last_disclosure_sha256", None),
+                "provider": getattr(backend, "selected_recipient", None),
                 "review_basis": basis, "model": response["model"], "usage": response["usage"]})
         return validated
 

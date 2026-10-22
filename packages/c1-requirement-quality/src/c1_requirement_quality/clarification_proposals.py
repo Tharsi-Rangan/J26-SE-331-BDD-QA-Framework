@@ -216,7 +216,7 @@ def validate_proposal(proposal: dict[str, Any], context: dict[str, Any], source_
 def propose_clarifications_run(input_path: Path, source: Path, out: Path, requirement_ids: list[str], *,
                                defect_diagnostics: Path | None = None, similarity_diagnostics: Path | None = None,
                                max_requests: int = 2, max_evidence_chars: int = 6000,
-                               max_context_chars: int = 12000, grounding_context=None) -> None:
+                               max_context_chars: int = 12000, grounding_context=None, consent_to=()) -> None:
     from c1_requirement_quality.contract import validate_contract_artifact as _validate_contract_artifact
     from c1_requirement_quality.source_integrity import VerifiedWorkflowContext, resolve_workflow_policy
     if out.exists():
@@ -249,7 +249,9 @@ def propose_clarifications_run(input_path: Path, source: Path, out: Path, requir
     for context in contexts:
         if len(json.dumps(context, ensure_ascii=False)) > max_context_chars:
             raise ValueError("Request context size limit exceeded; no request sent")
-    backend = GroqGeneratorBackend.from_environment()
+    from .qwen_provider import HybridQwenBackend, ExternalConsent
+    backend = HybridQwenBackend.from_environment(manifest, ExternalConsent(
+        manifest["sha256"], frozenset(consent_to), bool(consent_to), "questions"))
     proposals = []
     for context in contexts:
         started = time.perf_counter()
@@ -261,7 +263,10 @@ def propose_clarifications_run(input_path: Path, source: Path, out: Path, requir
                                       workflow_context=VerifiedWorkflowContext(input_path, source))
         proposals.append({"proposal": validated, "request": {
             "context_sha256": _hash(json.dumps(context, sort_keys=True, ensure_ascii=False).encode()),
-            "sent_context": context, "model_requested": backend.model, "model_returned": response["model"],
+            "local_validation_context": context, "disclosure_sha256": getattr(backend, "last_disclosure_sha256", None),
+            "model_requested": getattr(backend, "primary", backend).model, "model_returned": response["model"],
+            "provider_recipient": getattr(backend, "selected_recipient", None),
+            "provider_attempts": getattr(backend, "attempts", []),
             "recorded_at": datetime.now(timezone.utc).isoformat(), "latency_seconds": time.perf_counter() - started,
             "usage": response["usage"], "http_status": 200, "temperature": 0,
             "max_output_tokens": backend.max_output_tokens, "timeout_seconds": backend.timeout}})

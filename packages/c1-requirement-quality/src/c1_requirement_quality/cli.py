@@ -64,6 +64,15 @@ def build_parser() -> argparse.ArgumentParser:
     export_parser = sub.add_parser("export-refined", help="export authenticated Refined SRS DOCX and quality reports")
     export_parser.add_argument("--session", required=True)
     export_parser.add_argument("--out", required=True, help="fresh export directory")
+    export_parser.add_argument("--gold", help="optional independently human-labelled evaluation JSON")
+    evaluation_parser = sub.add_parser("evaluate-report", help="evaluate an exported report against optional independent human labels")
+    evaluation_parser.add_argument("--report", required=True)
+    evaluation_parser.add_argument("--out", required=True, help="fresh evaluation JSON file")
+    gold_mode = evaluation_parser.add_mutually_exclusive_group()
+    gold_mode.add_argument("--gold", help="independent human gold JSON")
+    gold_mode.add_argument("--template", action="store_true", help="write blank labels with no predictions prefilled")
+    providers_parser = sub.add_parser("provider-config", help="inspect redacted Qwen configuration; no SRS is transmitted")
+    providers_parser.add_argument("--check", action="store_true", help="explicitly request provider metadata only; no content inference")
     run_parser = sub.add_parser(
         "run",
         help="parse an SRS into C1 requirements",
@@ -102,8 +111,9 @@ def build_parser() -> argparse.ArgumentParser:
     gen_parser.add_argument("--in", dest="input_path", required=True, help="validated_requirements.json")
     gen_parser.add_argument("--srs", required=True, help="source SRS file")
     gen_parser.add_argument("--out", required=True, help="path for candidate_suggestions.json output sidecar")
-    gen_parser.add_argument("--backend", choices=("deterministic", "groq"), default="deterministic",
+    gen_parser.add_argument("--backend", choices=("deterministic", "groq", "qwen"), default="deterministic",
                             help="groq explicitly sends requirement/evidence context to the configured cloud model")
+    gen_parser.add_argument("--consent-to", action="append", default=[], help="explicit recipient consent: groq or hf:<pinned-host>")
     gen_parser.add_argument(
         "--clarification-answers",
         dest="clarification_answers",
@@ -126,6 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
     proposal_parser.add_argument("--max-requests", type=int, default=2)
     proposal_parser.add_argument("--max-evidence-chars", type=int, default=6000)
     proposal_parser.add_argument("--max-context-chars", type=int, default=12000)
+    proposal_parser.add_argument("--consent-to", action="append", default=[], help="explicit recipient consent: groq or hf:<pinned-host>")
     similarity_parser = sub.add_parser("diagnose-similarity", help="opt-in local MiniLM pair diagnostics; no decision effect")
     similarity_parser.add_argument("--in", dest="input_path", required=True)
     similarity_parser.add_argument("--out", required=True, help="new diagnostic JSON file")
@@ -676,6 +687,29 @@ def run(srs: Path, out: Path, run_id: str, project_code: str = "EX",
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.command == "evaluate-report":
+            from .evaluation import evaluate_run
+            result = evaluate_run(args.report, args.out, gold_path=args.gold, template=args.template)
+            print("[c1] " + ("Blank independent-label template written" if args.template else result["notice"]))
+            return 0
+        if args.command == "provider-config":
+            from .qwen_provider import configuration_status, configuration, HuggingFaceQwenBackend
+            from .groq_generator import GroqGeneratorBackend
+            status = configuration_status()
+            if args.check:
+                cfg = configuration()
+                clients = {"groq": GroqGeneratorBackend.from_environment()}
+                if cfg["HF_TOKEN"] and cfg["HF_QWEN_MODEL"]:
+                    clients["hugging_face"] = HuggingFaceQwenBackend(cfg["HF_TOKEN"], cfg["HF_QWEN_MODEL"])
+                status["checks"] = {}
+                for name, client in clients.items():
+                    try:
+                        client.verify_availability()
+                        status["checks"][name] = "configured model available (metadata check only)"
+                    except Exception:
+                        status["checks"][name] = "unavailable or configuration rejected; no SRS sent"
+            print(json.dumps(status, indent=2))
+            return 0
         if args.command == "tui":
             from c1_requirement_quality.tui import launch
             from c1_requirement_quality.demo_workflow import DemoSession
@@ -718,7 +752,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"[c1] authorized C1 output: {session.current}")
                 else:
                     from c1_requirement_quality.refined_export import export_refined_srs
-                    for name, path in export_refined_srs(session, Path(args.out)).items():
+                    for name, path in export_refined_srs(session, Path(args.out), include_handoff=True, gold_path=args.gold).items():
                         print(f"[c1] {name}: {path}")
             return 0
         if args.command == "propose-clarifications":
@@ -727,7 +761,7 @@ def main(argv: list[str] | None = None) -> int:
                 defect_diagnostics=Path(args.defect_diagnostics) if args.defect_diagnostics else None,
                 similarity_diagnostics=Path(args.similarity_diagnostics) if args.similarity_diagnostics else None,
                 max_requests=args.max_requests, max_evidence_chars=args.max_evidence_chars,
-                max_context_chars=args.max_context_chars)
+                max_context_chars=args.max_context_chars, consent_to=args.consent_to)
             return 0
         if args.command == "diagnose-similarity":
             from c1_requirement_quality.ml.similarity_diagnostics import similarity_diagnostics_run
@@ -757,9 +791,11 @@ def main(argv: list[str] | None = None) -> int:
             from c1_requirement_quality.rewrite_generator import generate_candidates_run
 
             backend = None
-            if args.backend == "groq":
-                from c1_requirement_quality.groq_generator import GroqGeneratorBackend
-                backend = GroqGeneratorBackend.from_environment()
+            if args.backend in {"groq", "qwen"}:
+                from c1_requirement_quality.qwen_provider import HybridQwenBackend, ExternalConsent
+                _, manifest = verify_source(Path(args.input_path), Path(args.srs))
+                backend = HybridQwenBackend.from_environment(manifest, ExternalConsent(
+                    manifest["sha256"], frozenset(args.consent_to), bool(args.consent_to), "rewrites"))
 
             generate_candidates_run(
                 Path(args.input_path),
