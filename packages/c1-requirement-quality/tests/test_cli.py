@@ -212,11 +212,12 @@ def test_validated_output_has_contract_fields_and_pending_analysis(tmp_path):
     requirement = output["requirements"][0]
     # SRS text "The system shall allow registration." fires no lexical rule.
     assert requirement["defects"] == []
-    assert requirement["consistency"]["status"] == "potential_conflict"
+    # A one-requirement document has no peer pair to leave unassessed.
+    assert requirement["consistency"]["status"] == "consistent"
     assert requirement["validation"]["status"] == "needs_review"
     # Quality analysis is now live: a clean requirement yields "pass", not "skipped".
     assert requirement["validation"]["checks"]["quality"] == "pass"
-    assert requirement["validation"]["checks"]["consistency"] == "skipped"
+    assert requirement["validation"]["checks"]["consistency"] == "pass"
     assert requirement["human_decision"] == "pending"
     assert requirement["bdd_ready"] is False
 

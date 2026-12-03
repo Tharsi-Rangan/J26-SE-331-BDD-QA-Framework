@@ -26,16 +26,25 @@ class Client:
     model, timeout, max_output_tokens, recipient = "qwen/test", 3, 512, "hf:novita"
 
     def __init__(self, error=None, reply=None):
-        self.calls, self.error, self.reply, self.checks = [], error, reply, 0
+        self.calls, self.error, self.reply, self.checks, self.methods = [], error, reply, 0, []
 
     def verify_availability(self):
         self.checks += 1
 
     def generate_multiple(self, text, defects, chunks, answers, **kwargs):
+        self.methods.append(("multi", kwargs.get("max_candidates")))
         self.calls.append(copy.deepcopy((text, defects, chunks, answers)))
         if self.error:
             raise self.error
         return [{"text": self.reply or text, "strategy": "untrusted_proposal",
+                 "source_evidence": {"source": "provider", "model": self.model}}]
+
+    def generate(self, text, defects, chunks, answers, *, max_candidates=1):
+        self.methods.append(("single", max_candidates))
+        self.calls.append(copy.deepcopy((text, defects, chunks, answers)))
+        if self.error:
+            raise self.error
+        return [{"text": self.reply or text, "strategy": "untrusted_single_proposal",
                  "source_evidence": {"source": "provider", "model": self.model}}]
 
 
@@ -56,6 +65,52 @@ def test_mask_restore_all_nested_evidence_and_context_minimization():
     assert "mapping" not in json.dumps(guard.attempts)
 
 
+def test_hosted_single_budget_uses_single_proposal_inside_consent_boundary():
+    client = Client()
+    guard = backend(client, recipients=("groq",))
+    output = guard.generate("The system shall retain logs.", [], [], [], max_candidates=1)
+    assert len(output) == 1
+    assert client.methods == [("single", 1)]
+    assert guard.attempts[-1]["candidate_count_returned"] == 1
+    assert guard.attempts[-1]["provider"] == "groq"
+    assert guard.attempts[-1]["usage"] == {
+        "prompt_tokens": None, "completion_tokens": None, "total_tokens": None}
+
+
+def test_provider_usage_is_recorded_only_when_valid_nonnegative_integers():
+    client = Client()
+    generate = client.generate
+    def generate_with_usage(*args, **kwargs):
+        result = generate(*args, **kwargs)
+        client.last_usage = {"prompt_tokens": 12, "completion_tokens": "unknown", "total_tokens": -1}
+        return result
+    client.generate = generate_with_usage
+    guard = backend(client, recipients=("groq",))
+    guard.generate("The system shall retain logs.", [], [], [], max_candidates=1)
+    assert guard.attempts[-1]["usage"] == {
+        "prompt_tokens": 12, "completion_tokens": None, "total_tokens": None}
+
+
+@pytest.mark.parametrize("budget", [2, 3])
+def test_hosted_multi_budget_is_forwarded_to_multi_proposal_method(budget):
+    client = Client()
+    guard = backend(client, recipients=("groq",))
+    output = guard.generate("The system shall retain logs.", [], [], [], max_candidates=budget)
+    assert len(output) == 1
+    assert client.methods == [("multi", budget)]
+
+
+def test_hosted_single_budget_rejects_provider_overproduction():
+    client = Client()
+    client.generate = lambda *args, **kwargs: [
+        {"text": "The system shall retain logs.", "source_evidence": {}},
+        {"text": "The system must retain logs.", "source_evidence": {}},
+    ]
+    guard = backend(client, recipients=("groq",))
+    with pytest.raises(GroqGenerationError, match="candidate budget"):
+        guard.generate("The system shall retain logs.", [], [], [], max_candidates=1)
+
+
 def test_authorized_fallback_is_bounded_and_uses_same_masked_context():
     primary, fallback = Client(GroqGenerationError("temporary failure", recoverable=True)), Client()
     guard = backend(primary, fallback)
@@ -66,6 +121,44 @@ def test_authorized_fallback_is_bounded_and_uses_same_masked_context():
     assert primary.calls == fallback.calls
     with pytest.raises(GroqGenerationError, match="budget"):
         guard.generate("The system shall retain logs.", [], [], [])
+
+
+def test_attempt_diagnostics_include_safe_failure_phase_and_runtime():
+    primary = Client(GroqGenerationError("sanitized", recoverable=True,
+        category="rate_limit_or_quota_failure", phase="generation", http_status=429,
+        provider_error_code="rate_limit_exceeded"))
+    guard = backend(primary, recipients=("groq",))
+    with pytest.raises(GroqGenerationError):
+        guard.generate("Synthetic requirement.", [], [], [], max_candidates=1)
+    attempt = guard.attempts[-1]
+    assert attempt["provider"] == "groq"
+    assert attempt["phase"] == "generation"
+    assert attempt["http_status"] == 429
+    assert attempt["category"] == "rate_limit_or_quota_failure"
+    assert attempt["provider_error_code"] == "rate_limit_exceeded"
+    assert attempt["retryable"] is True
+    assert isinstance(attempt["runtime_seconds"], float)
+
+
+def test_huggingface_can_be_selected_as_primary_without_groq_fallback(monkeypatch):
+    from c1_requirement_quality import qwen_provider
+    cfg = {"GROQ_API_KEY": "groq-secret", "GROQ_MODEL": "qwen/qwen3.8-27b",
+           "HF_TOKEN": "hf-secret", "HF_QWEN_MODEL": "Qwen/Qwen2.5-Coder-7B-Instruct:nscale",
+           "C1_PRIVACY_MODEL": "local-model", "GROQ_TIMEOUT_SECONDS": "30",
+           "GROQ_MAX_OUTPUT_TOKENS": "512"}
+    monkeypatch.setattr(qwen_provider, "configuration", lambda: cfg)
+    monkeypatch.setattr(qwen_provider.LocalDetector, "from_installed_model", lambda model: Detector())
+    consent = ExternalConsent(MANIFEST["sha256"], frozenset({"hf:nscale"}), True, "rewrites")
+    guard = HybridQwenBackend.from_environment(MANIFEST, consent, provider="hf:nscale", allow_fallback=False)
+    assert guard.primary.provider == "hf:nscale"
+    assert guard.fallback is None
+
+
+def test_huggingface_primary_requires_its_own_source_bound_consent():
+    provider = HuggingFaceQwenBackend("token", "Qwen/Qwen2.5-Coder-7B-Instruct:nscale")
+    consent = ExternalConsent(MANIFEST["sha256"], frozenset({"groq"}), True, "rewrites")
+    with pytest.raises(PrivacyError, match="primary recipient"):
+        HybridQwenBackend(MANIFEST, consent, provider, detector=Detector())
 
 
 @pytest.mark.parametrize("error", [GroqGenerationError("authentication rejected"), GroqGenerationError("invalid response"), PrivacyError("policy rejection")])
@@ -140,6 +233,16 @@ def test_hf_route_requires_explicit_host_and_live_structured_model(monkeypatch):
     monkeypatch.setattr(provider, "_request_json", lambda r: {"id": provider.base_model, "providers": [
         {"provider": "novita", "status": "live", "supports_structured_output": True}]})
     provider.verify_availability()
+    monkeypatch.setattr(provider, "_request_json", lambda r: {"id": provider.base_model, "providers": [
+        {"provider": "novita", "status": "live", "supports_structured_output": False}]})
+    with pytest.raises(GroqGenerationError) as unsupported:
+        provider.verify_availability()
+    assert unsupported.value.category == "model_availability_failure"
+    assert unsupported.value.diagnostic_code == "structured_output_unsupported"
+    monkeypatch.setattr(provider, "_request_json", lambda r: {"id": "different/model", "providers": []})
+    with pytest.raises(GroqGenerationError) as mismatch:
+        provider.verify_availability()
+    assert mismatch.value.diagnostic_code == "model_identifier_mismatch"
 
 
 def test_hf_chat_wire_format_and_model_binding(monkeypatch):
@@ -164,7 +267,9 @@ def test_model_unavailability_is_distinct_from_invalid_metadata(monkeypatch):
     monkeypatch.setattr(provider, "_request_json", lambda req: {"data": []})
     with pytest.raises(GroqGenerationError) as missing:
         provider.verify_availability()
-    assert missing.value.recoverable
+    assert not missing.value.recoverable
+    assert missing.value.category == "model_availability_failure"
+    assert missing.value.phase == "availability"
     monkeypatch.setattr(provider, "_request_json", lambda req: {"data": "invalid"})
     with pytest.raises(GroqGenerationError) as invalid:
         provider.verify_availability()

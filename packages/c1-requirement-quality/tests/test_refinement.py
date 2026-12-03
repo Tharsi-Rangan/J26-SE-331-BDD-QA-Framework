@@ -488,7 +488,9 @@ def test_regression_single_eligible_requirement_with_no_peer_pairs(verified_lega
     assert req["tier"] == "TIER_1_AUTO_REFINE"
     assert req["validation"]["checks"]["quality"] == "pass"
     assert req["validation"]["checks"]["grounding"] == "pass"
-    assert req["validation"]["checks"]["consistency"] == "skipped"
+    # The analyzer treats a verified single-requirement document as vacuously
+    # consistent; no peer pair is missing or unassessed.
+    assert req["validation"]["checks"]["consistency"] == "pass"
     assert req["validation"]["checks"]["bdd_readiness"] == "pass"
     assert req["validation"]["status"] == "passed"
     assert req["bdd_ready"] is True

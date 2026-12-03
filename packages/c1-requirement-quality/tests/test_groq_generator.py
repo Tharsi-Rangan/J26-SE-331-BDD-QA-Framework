@@ -1,5 +1,6 @@
 """Groq integration tests with mocked transport only; no live quota usage."""
 import copy
+import hashlib
 import io
 import json
 import socket
@@ -70,7 +71,30 @@ def test_http_errors_sanitized_without_retry(transport, status):
     with pytest.raises(GroqGenerationError) as error:
         GroqGeneratorBackend(KEY, MODEL).generate("The system shall send email.", [], [], [])
     assert str(status) in str(error.value) and KEY not in str(error.value)
+    assert error.value.http_status == status
+    assert error.value.phase == "generation"
+    assert error.value.retryable == (status in {408, 429, 500, 502, 503, 504})
     assert len(transport["calls"]) == 1
+
+
+def test_http_diagnostics_keep_only_allowlisted_code_and_safe_category(transport):
+    body = json.dumps({"error": {"code": "unsupported_parameter", "message": KEY}}).encode()
+    transport["error"] = urllib.error.HTTPError("https://api.groq.com", 400, "bad request", {}, io.BytesIO(body))
+    with pytest.raises(GroqGenerationError) as caught:
+        GroqGeneratorBackend(KEY, MODEL).generate("Synthetic requirement.", [], [], [])
+    assert caught.value.category == "unsupported_request_parameter"
+    assert caught.value.provider_error_code == "unsupported_parameter"
+    assert KEY not in str(caught.value)
+
+
+def test_http_diagnostics_discard_unknown_provider_error_codes(transport):
+    body = json.dumps({"error": {"code": "private-token-value", "message": "sensitive"}}).encode()
+    transport["error"] = urllib.error.HTTPError("https://api.groq.com", 401, "unauthorized", {}, io.BytesIO(body))
+    with pytest.raises(GroqGenerationError) as caught:
+        GroqGeneratorBackend(KEY, MODEL).generate("Synthetic requirement.", [], [], [])
+    assert caught.value.category == "authentication_or_permission_failure"
+    assert caught.value.provider_error_code is None
+    assert "private-token-value" not in repr(caught.value.__dict__)
 
 
 @pytest.mark.parametrize("error", [TimeoutError(KEY), urllib.error.URLError(KEY), OSError(KEY)])
@@ -109,7 +133,7 @@ def test_existing_grounding_veto_and_human_boundaries(transport, verified_legacy
     transport["body"] = envelope(measurable_rewrite="The system shall delete all accounts.")
     artifact = _minimal_artifact([_req("REQ-EX-001", "The system shall send email.")])
     original = copy.deepcopy(artifact)
-    sidecar = generate_candidate_suggestions(artifact, "The system shall send email.", backend=GroqGeneratorBackend(KEY, MODEL), workflow_context=verified_legacy(artifact, "The system shall send email."))
+    sidecar = generate_candidate_suggestions(artifact, "The system shall send email.", backend=GroqGeneratorBackend(KEY, MODEL), workflow_context=verified_legacy(artifact, "The system shall send email."), max_candidates=1)
     assert artifact == original
     row = sidecar["requirements"][0]
     assert row["requirement_id"] == "REQ-EX-001" and row["original_text"] == original["requirements"][0]["original_text"]
@@ -126,7 +150,8 @@ def test_source_supported_candidate_stays_proposal_only(transport, verified_lega
     artifact = _minimal_artifact([_req("REQ-EX-001", original,
         defects=[{"type": "ambiguous", "detector": "rule", "explanation": "weak modal"}])])
     sidecar = generate_candidate_suggestions(artifact, original + "\n" + candidate,
-                                             backend=GroqGeneratorBackend(KEY, MODEL), workflow_context=verified_legacy(artifact, original + "\n" + candidate))
+                                             backend=GroqGeneratorBackend(KEY, MODEL), workflow_context=verified_legacy(artifact, original + "\n" + candidate),
+                                             max_candidates=1)
     assert sidecar["requirements"][0]["ranked_candidates"]
     assert artifact["requirements"][0]["final_text"] == original
     assert artifact["requirements"][0]["human_decision"] == "pending"
@@ -139,9 +164,11 @@ def test_cloud_failure_does_not_publish_or_mutate_workflow(tmp_path, transport):
     before = {p: p.read_bytes() for p in path.parent.rglob('*') if p.is_file()}
     transport["error"] = urllib.error.URLError(KEY)
     output = tmp_path / "suggestions.json"
-    with pytest.raises(GroqGenerationError):
-        generate_candidates_run(path, source, output, backend=GroqGeneratorBackend(KEY, MODEL))
-    assert not output.exists()
+    generate_candidates_run(path, source, output, backend=GroqGeneratorBackend(KEY, MODEL))
+    report = json.loads(output.read_text())
+    assert report["requirements"][0]["generation"]["status"] == "failed"
+    assert report["requirements"][0]["ranked_candidates"] == []
+    assert report["requirements"][0]["generation"]["provider_attempts"][0]["status"] == "failed"
     assert all(p.read_bytes() == content for p, content in before.items())
 
 
@@ -162,6 +189,7 @@ def test_cli_opt_in_and_error_sanitization(tmp_path, monkeypatch, capsys):
     args = ['generate-candidates', '--in', 'input.json', '--srs', 'source.md', '--out', str(tmp_path / 'out.json')]
     assert build_parser().parse_args(args).backend == 'deterministic'
     assert build_parser().parse_args(args + ['--backend', 'groq']).backend == 'groq'
+    assert build_parser().parse_args(args + ['--backend', 'huggingface', '--consent-to', 'hf:nscale']).backend == 'huggingface'
     monkeypatch.setattr(GroqGeneratorBackend, 'from_environment', classmethod(lambda cls: pytest.fail('Source must be verified before provider setup')))
     assert main(args + ['--backend', 'groq']) == 1
     assert 'Source integrity' in capsys.readouterr().err
@@ -179,7 +207,8 @@ def test_mocked_live_cli_path_publishes_only_sidecar(tmp_path, transport, monkey
     monkeypatch.setattr(HybridQwenBackend, 'from_environment', classmethod(lambda cls, *args, **kwargs: backend))
     output = tmp_path / 'cloud-suggestions.json'
     assert main(['generate-candidates', '--in', str(path), '--srs', str(source),
-                 '--out', str(output), '--backend', 'groq', '--consent-to', 'groq']) == 0
+                 '--out', str(output), '--backend', 'groq', '--consent-to', 'groq',
+                 '--max-candidates', '1']) == 0
     report = json.loads(output.read_text())
     assert report['generator']['backend'] == 'GroqGeneratorBackend'
     assert report['generator']['baseline_type'] == 'API LLM proposal generator'
@@ -189,6 +218,41 @@ def test_mocked_live_cli_path_publishes_only_sidecar(tmp_path, transport, monkey
     assert row['rejected_candidates'][0]['source_evidence']['human_review_required'] is True
     assert all(p.read_bytes() == content for p, content in before.items())
     assert len(transport['calls']) == 1
+
+
+def test_cli_selects_huggingface_primary_with_only_hf_consent(tmp_path, monkeypatch):
+    from test_workflow_persistence import initial
+    from c1_requirement_quality.qwen_provider import HybridQwenBackend
+    path, source, _ = initial(tmp_path, "The system shall retain logs.")
+    captured = {}
+    class Backend:
+        generation_kind = "api_llm"
+        provider = "hf:nscale"
+        model = "Qwen/Qwen2.5-Coder-7B-Instruct:nscale"
+        attempts = []
+        def generate(self, *args, **kwargs):
+            return []
+        def generation_configuration(self, max_candidates):
+            return {"backend": "SyntheticHFBackend", "generation_kind": self.generation_kind,
+                    "provider": self.provider, "model_version": self.model,
+                    "configured_model_identifier": self.model, "max_candidates": max_candidates}
+        def prompt_provenance(self, max_candidates):
+            from c1_requirement_quality.groq_generator import prompt_provenance
+            return prompt_provenance(max_candidates)
+    def build(cls, manifest, consent, **kwargs):
+        captured.update(provider=kwargs.get("provider"), allow_fallback=kwargs.get("allow_fallback"),
+                        recipients=consent.recipients, source_sha256=consent.source_sha256)
+        return Backend()
+    monkeypatch.setattr(HybridQwenBackend, "from_environment", classmethod(build))
+    output = tmp_path / "hf-proposals.json"
+    assert main(["generate-candidates", "--in", str(path), "--srs", str(source),
+                 "--out", str(output), "--backend", "huggingface", "--consent-to", "hf:nscale",
+                 "--max-candidates", "1"]) == 0
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert captured["provider"] == "hf:nscale" and captured["allow_fallback"] is False
+    assert captured["recipients"] == frozenset({"hf:nscale"})
+    assert captured["source_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+    assert report["generator"]["generation_configuration"]["provider"] == "hf:nscale"
 
 
 def test_existing_output_prevents_cloud_request(tmp_path, transport):

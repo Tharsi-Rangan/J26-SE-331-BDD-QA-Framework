@@ -5,6 +5,7 @@ import json
 import hashlib
 import os
 import re
+import time
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +15,12 @@ from dotenv import dotenv_values
 from .groq_generator import GroqGeneratorBackend, GroqGenerationError
 from .privacy import DisclosurePacket, LocalDetector, PrivacyError, masked_dispatch
 from .source_integrity import require_cloud_shareable
+
+
+def _normalized_usage(value):
+    usage = value if isinstance(value, dict) else {}
+    return {key: (usage.get(key) if type(usage.get(key)) is int and usage[key] >= 0 else None)
+            for key in ("prompt_tokens", "completion_tokens", "total_tokens")}
 
 
 def configuration():
@@ -49,21 +56,43 @@ class HuggingFaceQwenBackend(GroqGeneratorBackend):
         self.base_model, self.host = model.split(":")
         self.recipient = "hf:" + self.host
 
+    @property
+    def provider(self):
+        return self.recipient
+
     def _request_json(self, request):
         try:
             return super()._request_json(request)
         except GroqGenerationError as error:
-            raise GroqGenerationError(str(error).replace("Groq", "Hugging Face"), recoverable=error.recoverable) from None
+            raise GroqGenerationError(str(error).replace("Groq", "Hugging Face"),
+                recoverable=error.recoverable, retryable=error.retryable,
+                category=error.category, phase=error.phase, http_status=error.http_status,
+                provider_error_code=error.provider_error_code,
+                diagnostic_code=error.diagnostic_code) from None
 
     def verify_availability(self):
+        self._diagnostic_phase = "availability"
         result = self._request_json(urllib.request.Request(
             "https://router.huggingface.co/v1/models/" + self.base_model,
             headers={"Authorization": "Bearer " + self._api_key, "Accept": "application/json"}))
         providers = result.get("providers", [])
-        if result.get("id") != self.base_model or not any(
-                p.get("provider") == self.host and p.get("status") == "live"
-                and p.get("supports_structured_output") is True for p in providers):
-            raise GroqGenerationError("Configured HF Qwen route is not live with verified structured-output support")
+        if result.get("id") != self.base_model:
+            raise GroqGenerationError("Configured HF Qwen route is not live with verified structured-output support",
+                category="model_availability_failure", phase="availability",
+                diagnostic_code="model_identifier_mismatch")
+        route = next((p for p in providers if isinstance(p, dict) and p.get("provider") == self.host), None)
+        if route is None:
+            raise GroqGenerationError("Configured HF Qwen route is not live with verified structured-output support",
+                category="model_availability_failure", phase="availability",
+                diagnostic_code="provider_route_unavailable")
+        if route.get("status") != "live":
+            raise GroqGenerationError("Configured HF Qwen route is not live with verified structured-output support",
+                category="model_availability_failure", phase="availability",
+                diagnostic_code="provider_route_not_live")
+        if route.get("supports_structured_output") is not True:
+            raise GroqGenerationError("Configured HF Qwen route is not live with verified structured-output support",
+                category="model_availability_failure", phase="availability",
+                diagnostic_code="structured_output_unsupported")
 
     def _complete(self, messages):
         result = self._request_json(urllib.request.Request(
@@ -90,8 +119,9 @@ class HybridQwenBackend:
 
     def __init__(self, manifest, consent, primary, *, fallback=None, detector=None, progress=None, max_requests=2):
         require_cloud_shareable(manifest)
+        primary_recipient = getattr(primary, "provider", "groq")
         if (not isinstance(consent, ExternalConsent) or consent.confirmed is not True
-                or consent.source_sha256 != manifest["sha256"] or "groq" not in consent.recipients
+                or consent.source_sha256 != manifest["sha256"] or primary_recipient not in consent.recipients
                 or consent.purpose not in {"rewrites", "questions"}):
             raise PrivacyError("Explicit source-bound consent for the primary recipient and purpose is required")
         if type(max_requests) is not int or not 1 <= max_requests <= 2:
@@ -101,16 +131,64 @@ class HybridQwenBackend:
         self.model, self.timeout, self.max_output_tokens = primary.model, primary.timeout, primary.max_output_tokens
         self.attempts = []
 
+    def generation_configuration(self, max_candidates):
+        """Expose the underlying provider configuration through this consent wrapper."""
+        from .groq_generator import prompt_provenance
+        prompt = prompt_provenance(max_candidates)
+        getter = getattr(self.primary, "generation_configuration", None)
+        config = getter(max_candidates) if callable(getter) else {
+            "generation_kind": self.generation_kind, "provider": getattr(self.primary, "provider", "groq"),
+            "model_version": self.primary.model, "configured_model_identifier": self.primary.model,
+            "model_revision": None, "temperature": 0, "timeout_seconds": getattr(self.primary, "timeout", None),
+            "max_output_tokens": getattr(self.primary, "max_output_tokens", None), "max_candidates": max_candidates,
+            "prompt_family": prompt["prompt_family"], "validation_policy": "current-c1-candidate-validation",
+        }
+        return {**config, "backend": self.__class__.__name__,
+            "configured_backend": self.primary.__class__.__name__,
+            "provider": getattr(self.primary, "provider", getattr(self.primary, "recipient", "groq")),
+            "model_version": self.primary.model,
+            "configured_model_identifier": self.primary.model,
+            "model_revision": None,
+            "authorized_fallback_recipients": sorted(
+                {self.fallback.recipient} if self.fallback is not None
+                and self.fallback.recipient in self.consent.recipients else set()),
+            "max_candidates": max_candidates,
+            "prompt_family": prompt["prompt_family"],
+            "validation_policy": "current-c1-candidate-validation"}
+
+    def prompt_provenance(self, max_candidates):
+        getter = getattr(self.primary, "prompt_provenance", None)
+        if callable(getter):
+            return getter(max_candidates)
+        from .groq_generator import prompt_provenance
+        return prompt_provenance(max_candidates)
+
     @classmethod
-    def from_environment(cls, manifest, consent, *, progress=None):
+    def from_environment(cls, manifest, consent, *, progress=None, provider="groq", allow_fallback=True):
         cfg = configuration()
         try:
             options = {"timeout": float(cfg["GROQ_TIMEOUT_SECONDS"] or "30"),
                        "max_output_tokens": int(cfg["GROQ_MAX_OUTPUT_TOKENS"] or "512")}
         except (ValueError, TypeError):
             raise GroqGenerationError("Invalid provider timeout or output-token configuration") from None
-        primary = GroqGeneratorBackend(cfg["GROQ_API_KEY"], cfg["GROQ_MODEL"], **options)
-        fallback = HuggingFaceQwenBackend(cfg["HF_TOKEN"], cfg["HF_QWEN_MODEL"], **options) if cfg["HF_TOKEN"] and cfg["HF_QWEN_MODEL"] else None
+        if provider == "groq":
+            primary = GroqGeneratorBackend(cfg["GROQ_API_KEY"], cfg["GROQ_MODEL"], **options)
+            fallback = None
+            if allow_fallback and cfg["HF_TOKEN"] and cfg["HF_QWEN_MODEL"]:
+                candidate = HuggingFaceQwenBackend(cfg["HF_TOKEN"], cfg["HF_QWEN_MODEL"], **options)
+                if candidate.recipient in consent.recipients:
+                    fallback = candidate
+        elif provider.startswith("hf:"):
+            primary = HuggingFaceQwenBackend(cfg["HF_TOKEN"], cfg["HF_QWEN_MODEL"], **options)
+            if primary.recipient != provider:
+                raise GroqGenerationError("Configured Hugging Face route does not match the explicitly selected recipient",
+                    category="model_availability_failure", phase="configuration")
+            fallback = None
+        else:
+            raise GroqGenerationError("Select Groq or an explicitly pinned Hugging Face provider route",
+                category="configuration_failure", phase="configuration")
+        if provider not in consent.recipients:
+            raise PrivacyError("Explicit source-bound consent for the selected provider is required")
         detector = LocalDetector.from_installed_model(cfg["C1_PRIVACY_MODEL"])
         return cls(manifest, consent, primary, fallback=fallback, detector=detector, progress=progress)
 
@@ -130,7 +208,8 @@ class HybridQwenBackend:
             if len(json.dumps(masked, ensure_ascii=False)) > 12000:
                 raise PrivacyError("Minimized masked context exceeds the disclosure limit")
             self.last_disclosure_sha256 = hashlib.sha256(json.dumps(masked, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-            choices = [("groq", self.primary)]
+            primary_recipient = getattr(self.primary, "provider", "groq")
+            choices = [(primary_recipient, self.primary)]
             if self.fallback is not None and self.fallback.recipient in self.consent.recipients:
                 choices.append((self.fallback.recipient, self.fallback))
             for index, (recipient, provider) in enumerate(choices):
@@ -138,14 +217,23 @@ class HybridQwenBackend:
                     break
                 self.remaining -= 1
                 self.progress("Generating with Qwen via " + recipient + (" (authorised fallback)" if index else ""))
+                started = time.perf_counter()
+                phase = "availability"
                 try:
+                    if hasattr(provider, "last_usage"):
+                        provider.last_usage = {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None}
                     provider.verify_availability()
                     with masked_dispatch():
+                        phase = "generation"
                         if method == "propose_clarification":
                             result = provider.propose_clarification(masked)
                         else:
                             result = getattr(provider, method)(masked["requirement"], masked["defects"], masked["evidence"], masked["answers"], **kwargs)
-                    self.attempts.append({"recipient": recipient, "model": provider.model, "status": "received"})
+                    if method in {"generate", "generate_multiple"}:
+                        budget = kwargs.get("max_candidates")
+                        if (type(budget) is not int or not isinstance(result, list)
+                                or len(result) > budget):
+                            raise GroqGenerationError("Provider returned more proposals than the requested candidate budget")
                     restored = packet.restore(result)
                     if method != "propose_clarification":
                         required = set(re.findall(r"__C1_PRIVATE_[A-Za-z0-9_]+__", masked["requirement"]))
@@ -157,31 +245,76 @@ class HybridQwenBackend:
                                 source=recipient, provider=recipient, model=provider.model, privacy_policy="c1-local-disclosure-v1")
                             if recipient != "groq":
                                 candidate["strategy"] = "hf_qwen_proposal"
+                    usage = getattr(provider, "last_usage", None)
+                    usage = _normalized_usage(usage)
+                    self.attempts.append({"recipient": recipient, "provider": recipient,
+                        "model": provider.model, "status": "received", "usage": usage,
+                        "candidate_count_returned": len(restored) if isinstance(restored, list) else None,
+                        "phase": "complete", "category": None, "http_status": None,
+                        "provider_error_code": None, "retryable": False,
+                        "runtime_seconds": round(time.perf_counter() - started, 6)})
                     self.model = provider.model
                     self.selected_recipient = recipient
                     self.progress("Checking the question against source and saved review state" if purpose == "questions"
                                   else "Validating generated candidates with independent local checks")
                     return restored
                 except GroqGenerationError as error:
-                    self.attempts.append({"recipient": recipient, "model": provider.model, "status": "recoverable_failure" if error.recoverable else "rejected"})
+                    usage = getattr(provider, "last_usage", None)
+                    if not isinstance(usage, dict):
+                        usage = _normalized_usage(None)
+                    self.attempts.append({"recipient": recipient, "provider": recipient,
+                        "model": provider.model,
+                        "status": "recoverable_failure" if error.recoverable else "rejected",
+                        "usage": _normalized_usage(usage),
+                        "candidate_count_returned": None,
+                        "phase": error.phase if error.phase != "generation" or phase == "availability" else phase,
+                        "category": error.category, "http_status": error.http_status,
+                        "provider_error_code": error.provider_error_code,
+                        "diagnostic_code": error.diagnostic_code,
+                        "retryable": error.retryable,
+                        "runtime_seconds": round(time.perf_counter() - started, 6)})
                     if not error.recoverable or index + 1 == len(choices):
                         raise
                 except PrivacyError:
+                    self.attempts.append({"recipient": recipient, "provider": recipient,
+                        "model": provider.model, "status": "rejected",
+                        "usage": _normalized_usage(None),
+                        "candidate_count_returned": None, "phase": phase,
+                        "category": "privacy_policy_rejection", "http_status": None,
+                        "provider_error_code": None, "retryable": False,
+                        "runtime_seconds": round(time.perf_counter() - started, 6)})
                     raise
                 except Exception:
+                    self.attempts.append({"recipient": recipient, "provider": recipient,
+                        "model": provider.model, "status": "failed",
+                        "usage": _normalized_usage(None),
+                        "candidate_count_returned": None, "phase": phase,
+                        "category": "unexpected_provider_failure", "http_status": None,
+                        "provider_error_code": None, "retryable": False,
+                        "runtime_seconds": round(time.perf_counter() - started, 6)})
                     raise GroqGenerationError("Provider operation failed; untrusted error details were suppressed") from None
             raise GroqGenerationError("Authorised provider request budget exhausted")
         finally:
             packet.clear()
 
     def generate_multiple(self, text, defects, chunks, answers, *, max_candidates=3):
+        if type(max_candidates) is not int or max_candidates not in {2, 3}:
+            raise ValueError("Multiple generation requires 2 or 3 candidates")
         context = {"requirement": text,
                    "defects": [{k: d[k] for k in ("type", "evidence_span", "explanation") if k in d} for d in defects],
                    "evidence": [{k: e[k] for k in ("chunk_id", "text") if k in e} for e in chunks[:3]],
                    "answers": [{k: a[k] for k in ("question", "answer", "replaces_span") if k in a} for a in answers[:8]]}
         return self._call("generate_multiple", context, purpose="rewrites", max_candidates=max_candidates)
 
-    generate = generate_multiple
+    def generate(self, text, defects, chunks, answers, *, max_candidates=3):
+        if type(max_candidates) is not int or not 1 <= max_candidates <= 3:
+            raise ValueError("max_candidates must be an integer from 1 through 3")
+        context = {"requirement": text,
+                   "defects": [{k: d[k] for k in ("type", "evidence_span", "explanation") if k in d} for d in defects],
+                   "evidence": [{k: e[k] for k in ("chunk_id", "text") if k in e} for e in chunks[:3]],
+                   "answers": [{k: a[k] for k in ("question", "answer", "replaces_span") if k in a} for a in answers[:8]]}
+        method = "generate" if max_candidates == 1 else "generate_multiple"
+        return self._call(method, context, purpose="rewrites", max_candidates=max_candidates)
 
     def propose_clarification(self, context):
         # Provenance and local paths remain local; reference IDs are preserved.

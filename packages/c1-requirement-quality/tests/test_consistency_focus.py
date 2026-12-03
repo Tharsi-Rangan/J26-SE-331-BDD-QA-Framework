@@ -34,3 +34,25 @@ def test_focus_never_clears_or_reclassifies_comparisons(left, right, priority):
     before = copy.deepcopy(pair)
     assert review_focus(pair)[0] == priority
     assert pair == before
+
+
+@pytest.mark.parametrize("left,right,label", [
+    ("The system shall allow export when the user is an administrator.",
+     "The system shall not allow export when the user is a guest.",
+     "Shared obligation, different stated conditions"),
+    ("The administrator shall approve account deletion.",
+     "The user shall approve account deletion.",
+     "Shared obligation, different named actors"),
+])
+def test_explicit_actor_and_condition_differences_prioritize_review_without_deciding(left, right, label):
+    pair = pair_for(left, right)
+    before = copy.deepcopy(pair)
+
+    priority, actual_label, reason = review_focus(pair)
+
+    assert priority == 2
+    assert actual_label == label
+    assert "unverified" in reason
+    assert "not a conflict" in reason or "does not classify" in reason
+    assert pair == before
+    assert pair["current_deterministic"]["classification"] == "unassessed"

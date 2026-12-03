@@ -40,6 +40,12 @@ def test_recommendation_independently_checks_candidates_without_selection_or_inf
     result = session.review_recommendation(rid)
     assert result["recommended_candidate_id"] == stable_candidate_id(rid, _FINAL)
     assert result["candidates"][0]["rank"] == 1
+    from c1_requirement_quality.tui import recommendation_text
+    explanation = recommendation_text(original, result).plain
+    assert "C1 ordering aid" in explanation and "heuristic score" in explanation
+    assert "grounding gate passed" in explanation and "BDD-readiness gate passed" in explanation
+    assert "uncalibrated ordering aid" in explanation and "downstream outcomes" in explanation
+    assert "more linked evidence, shorter wording, then stable candidate ID" in explanation
     assert any(item["text"] == original for item in result["blocked"])
     assert result["requires_explicit_human_review"] and not result["approval_authorized"]
     assert all(v == "pass" or k == "consistency" and v == "skipped"
@@ -49,6 +55,37 @@ def test_recommendation_independently_checks_candidates_without_selection_or_inf
     assert control["analyses"] == analyses and not reopened.approval_intents()
     assert reopened.review_read()[3]["requirements"][rid]["selected_candidate_id"] is None
     assert not reopened.read()[0]["requirements"][0]["bdd_ready"]
+
+
+@pytest.mark.parametrize("review", [_REQUIREMENT], indirect=True)
+def test_two_candidate_proposals_are_independently_checked_before_ranking(review):
+    session, rid, _, _, _ = review
+    confirmed_answer(session, rid)
+    texts = [_FINAL, "Within 2 seconds, the system shall display search results."]
+
+    class Backend:
+        def generate(self, *args, **kwargs):
+            return [{"text": text, "strategy": "synthetic-proposal", "source_evidence": {}}
+                    for text in texts]
+
+    result = session.generate_review_candidates([rid], backend=Backend())["requirements"][0]
+    assert [candidate["text"] for candidate in result["ranked_candidates"]] == texts[:1]
+    assert any(candidate["text"] == texts[1] for candidate in result["rejected_candidates"])
+    assert result["rejected_candidates"]
+    receipts = session.candidate_grounding_context().receipts
+    for text in texts:
+        cid = stable_candidate_id(rid, text)
+        status = session.candidate_validation_status(rid, cid)
+        assert status["state"] == "COMPLETED"
+        assert cid in receipts
+        assert status["verdict"] == "INCONCLUSIVE"  # original SRS has a placeholder
+    recommendation = session.review_recommendation(rid)
+    assert len(recommendation["candidates"]) == 1
+    assert recommendation["recommended_candidate_id"] in {
+        stable_candidate_id(rid, text) for text in texts}
+    assert recommendation["requires_explicit_human_review"]
+    assert not recommendation["approval_authorized"]
+    assert not session.approval_intents()
 
 
 @pytest.mark.parametrize("review", [_REQUIREMENT], indirect=True)

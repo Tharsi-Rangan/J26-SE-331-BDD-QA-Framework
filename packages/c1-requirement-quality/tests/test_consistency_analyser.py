@@ -1,3 +1,5 @@
+import pytest
+
 from c1_requirement_quality.consistency_analyser import (
     analyse_consistency,
     consistency_for_requirement,
@@ -51,6 +53,22 @@ def test_overlapping_numeric_bounds_are_consistent():
     assert pair["classification"] == "consistent"
 
 
+def test_up_to_is_an_inclusive_upper_bound_and_preserves_numeric_conflict_detection():
+    pair = _pair(analyse_consistency([
+        _req(1, "The system shall permit at most three attempts."),
+        _req(2, "The system shall permit up to three attempts."),
+    ]))
+    assert pair["classification"] == "consistent"
+    assert pair["evidence"][0]["text"] == "at most three attempts"
+    assert pair["evidence"][1]["text"] == "up to three attempts"
+
+    conflict = _pair(analyse_consistency([
+        _req(1, "The system shall permit at most three attempts."),
+        _req(2, "The system shall permit at least four attempts."),
+    ]))
+    assert conflict["classification"] == "conflict"
+
+
 def test_numeric_bounds_with_unknown_or_different_units_are_only_potential():
     pair = _pair(analyse_consistency([
         _req(1, "The response time shall be at least 2 seconds."),
@@ -81,6 +99,57 @@ def test_different_conditions_do_not_become_a_confirmed_conflict():
     assert numeric_pair["classification"] == "unassessed"
 
 
+@pytest.mark.parametrize("left,right", [
+    ("The system shall allow export when the account is active.",
+     "The system shall not allow export when the account is inactive."),
+    ("The system shall allow export when the account is enabled.",
+     "The system shall prohibit export when the account is disabled."),
+])
+def test_explicitly_complementary_conditions_scope_opposite_obligations_apart(left, right):
+    pair = _pair(analyse_consistency([_req(1, left), _req(2, right)]))
+
+    assert pair["classification"] == "consistent"
+    assert "mutually exclusive" in pair["explanation"]
+    for evidence, original in zip(pair["evidence"], (left, right), strict=True):
+        assert original[evidence["start_offset"]:evidence["end_offset"]] == evidence["text"]
+
+
+def test_explicit_exclusive_notification_channel_is_a_potential_conflict_with_bound_evidence():
+    email_policy = "University email is the only approved outbound notification channel for the pilot."
+    sms_requirement = "The system shall send SMS reminders to every student before an appointment."
+    pair = _pair(analyse_consistency([_req(1, sms_requirement), _req(2, email_policy)]))
+
+    assert pair["classification"] == "potential_conflict"
+    assert pair["analysis_state"] == "analyzed"
+    assert pair["comparison_kind"] == "exclusive_notification_channel"
+    assert "Shared pilot applicability is not established" in pair["explanation"]
+    assert pair["applicability"]["status"] == "potentially_related"
+    assert [e["text"] for e in pair["evidence"]] == ["SMS", "email is the only approved outbound notification channel"]
+
+    reversed_pair = _pair(analyse_consistency([_req(1, email_policy), _req(2, sms_requirement)]))
+    assert reversed_pair["classification"] == "potential_conflict"
+    assert [e["text"] for e in reversed_pair["evidence"]] == [
+        "email is the only approved outbound notification channel", "SMS"]
+
+
+def test_ambiguous_reservation_and_performance_pairs_are_related_not_confirmed_conflicts():
+    reservation = _pair(analyse_consistency([
+        _req(1, "The system shall allow an authenticated student to reserve one available appointment slot."),
+        _req(2, "The system shall permit a student to reserve up to three future appointments at once."),
+    ]))
+    assert reservation["classification"] == "potential_conflict"
+    assert reservation["comparison_kind"] == "reservation_cardinality_scope"
+    assert "compatibility is not inferred" in reservation["explanation"]
+
+    performance = _pair(analyse_consistency([
+        _req(1, "The system shall respond to appointment searches within 3 seconds for at least 95% of requests when 100 users are active concurrently."),
+        _req(2, "The system shall be fast and reliable during busy periods."),
+    ]))
+    assert performance["classification"] == "potential_conflict"
+    assert performance["comparison_kind"] == "measured_qualitative_performance_scope"
+    assert "no equivalence or shared threshold is established" in performance["explanation"]
+
+
 def test_unrelated_requirements_and_missing_comparable_evidence_are_unassessed():
     analysis = analyse_consistency([
         _req(1, "The system shall encrypt stored data."),
@@ -90,6 +159,8 @@ def test_unrelated_requirements_and_missing_comparable_evidence_are_unassessed()
     assert pair["classification"] == "unassessed"
     assert pair["evidence"] == []
     assert analysis["pairs_unassessed"] == 1
+    assert pair["applicability"]["status"] == "insufficient_evidence"
+    assert "not a finding of non-applicability" in pair["applicability"]["reason"]
     assert consistency_for_requirement("REQ-EX-001", analysis)["check"] == "skipped"
 
 

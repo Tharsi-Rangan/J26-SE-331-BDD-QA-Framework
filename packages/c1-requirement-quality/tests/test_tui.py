@@ -4,6 +4,7 @@ All reviewer input here is explicitly synthetic test data, not stakeholder
 answers or actual user approval. Live requests are prohibited by the fixture.
 """
 import asyncio
+import hashlib
 import json
 import socket
 from unittest.mock import patch
@@ -12,7 +13,8 @@ import pytest
 
 pytest.importorskip("textual")
 from textual.widgets import Checkbox, Input, OptionList, Select, SelectionList, Static, TextArea
-from c1_requirement_quality.tui import C1App, Dashboard, Details, ImportScreen, ReviewForm, SessionScreen
+from c1_requirement_quality.tui import (C1App, AnalysisScreen, Dashboard, Details, ImportScreen,
+    QualitySummaryScreen, ReviewForm, SessionScreen, SessionsScreen)
 from c1_requirement_quality.demo_workflow import DemoSession
 from test_candidate_validation import context
 from test_grounded_review_intents import review
@@ -139,16 +141,71 @@ def test_keyboard_dashboard_help_import_and_cancel(tmp_path):
     run_journey(journey())
 
 
-@pytest.mark.parametrize("review", [("The system shall wait for [timeout].",
-    ["The system shall wait for [timeout]."])], indirect=True)
-def test_selectable_human_answer_generation_approval_export_resume(review, tmp_path):
-    session, rid, _, control, factory = review
+def test_selectable_human_answer_generation_approval_export_resume(context, tmp_path, monkeypatch):
+    """Exercise import-created RAG review-to-export through Textual.
+
+    The companion ``test_import_progress_uses_actual_stage_events_with_injected_models``
+    independently checks stage progress and injected advisory-model provenance.
+    This journey verifies the same import boundary through publication and export.
+    """
+    from c1_requirement_quality import cli
+    from types import SimpleNamespace
+    from c1_requirement_quality.ml.ml_defect_classifier import EXPERIMENT2_FILES, EXPERIMENT2_LABELS
+    _, _, _, _, control, factory = context
+
+    class Classifier:
+        model_name = "distilbert-requirement-defects"
+
+        def validate_checkpoint(self):
+            return {"mapping_status": "VERIFIED", "checkpoint_sha256": EXPERIMENT2_FILES["model.safetensors"],
+                    "mapping_provenance": "Injected test adapter; no actual model inference"}
+
+        def classify(self, text, *, requirement_id):
+            return SimpleNamespace(to_dict=lambda: {**self.validate_checkpoint(), "requirement_id": requirement_id,
+                "text": text, "scores": {label: 0.2 for label in EXPERIMENT2_LABELS}, "threshold_applied": None,
+                "predicted_defects": [], "model_name": self.model_name, "token_limit": 128, "truncated": False})
+
+    source = tmp_path / "srs.md"
+    source.write_text("# Requirements\n1. The system shall wait for [timeout].\n", encoding="utf-8")
+    original = source.read_bytes()
+    monkeypatch.setattr(cli, "RAGGroundingAnalyser", factory)
+    # Keep the security-sensitive archived evidence path under MAX_PATH on
+    # Windows; tmp_path itself has a long pytest-generated test-name segment.
+    root = tmp_path.parent / "s"
     export = tmp_path / "handoff"
     async def journey():
-        app = C1App(session=session, root=tmp_path, analyser_factory=factory)
+        app = C1App(root=root, classifier=Classifier(), analyser_factory=factory)
         async with app.run_test(size=(120, 46)) as pilot:
+            await pilot.press("enter")
+            assert isinstance(app.screen, ImportScreen)
+            app.screen.query_one(Input).value = str(source)
+            await pilot.click("#preview")
+            assert app.screen.query_one("#analyse").disabled is False
+            await pilot.click("#analyse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(app.screen, AnalysisScreen)
+            assert all(state == "completed" for state in app.screen.states.values()), (
+                app.screen.states, str(app.screen.query_one("#analysis-result", Static).render()))
+            await pilot.click("#open-review")
+            assert isinstance(app.screen, QualitySummaryScreen)
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.click("#start-guided-review")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            assert isinstance(app.screen, SessionScreen)
             screen = app.screen
-            assert isinstance(screen, SessionScreen)
+            session = screen.session
+            rid = session.read()[0]["requirements"][0]["requirement_id"]
+            data, _, manifest, _ = session.read()
+            assert session.meta["mandatory_rag"] is True
+            assert manifest["rag_policy"] == "c1-initial-rag-v1"
+            assert manifest["sha256"] == hashlib.sha256(original).hexdigest()
+            assert session.source.read_bytes() == original
+            assert data["requirements"][0]["original_text"].strip() == \
+                "The system shall wait for [timeout]."
+            assert (session.current.parent / "rag_diagnostics.json").is_file()
             screen.query_one("#search", Input).value = "wait"
             await pilot.pause()
             assert screen.query_one("#requirements").row_count == 1
@@ -172,15 +229,49 @@ def test_selectable_human_answer_generation_approval_export_resume(review, tmp_p
             await app.workers.wait_for_complete()
             await pilot.pause()
             await submit(app, pilot, {"action": "select", "reviewer": "synthetic-reviewer"})
+            selected = screen.session.review_read()[3]["requirements"][rid]
+            candidate_id = selected["selected_candidate_id"]
+            assert candidate_id in selected["candidates"]
+            candidate_text = selected["candidates"][candidate_id]["text"]
+            receipt_status = screen.session.candidate_validation_status(rid, candidate_id)
+            assert receipt_status["state"] == "COMPLETED"
+            # The original SRS contains an unresolved placeholder. Its source
+            # receipt must remain inconclusive; the confirmed answer is separate
+            # attributed human evidence consumed by the approval assessment.
+            assert receipt_status["verdict"] == "INCONCLUSIVE"
+            receipt_context = screen.session.candidate_grounding_context()
+            assert candidate_id in receipt_context.receipts
+            receipt_path, receipt_sha256 = receipt_context.receipts[candidate_id]
+            from c1_requirement_quality.rag.candidate_validation import load_candidate_validation
+            receipt = load_candidate_validation(receipt_path, screen.session.current, screen.session.source,
+                rid, candidate_text, expected_sha256=receipt_sha256, analyser_factory=factory)
+            assert receipt["binding"]["candidate_id"] == candidate_id
+            assert receipt["binding"]["requirement_id"] == rid
+            assert receipt["binding"]["source_sha256"] == screen.session.read()[2]["sha256"]
+            assert receipt["candidate_text"] == candidate_text
+            assessment = screen.session.approval_assessment(rid)
+            assert assessment["approval_eligible"]
+            assert assessment["evaluation"]["grounding"]["meaning_preservation"]["status"] == \
+                "traceable_to_explicit_human_clarification"
             await choose(pilot, screen, 7)
             await app.workers.wait_for_complete()
             await pilot.pause()
             assert isinstance(app.screen, ReviewForm)
+            parent_snapshot = screen.session.current
             await submit(app, pilot, {"reviewer": "synthetic-reviewer"})
-            assert screen.session.approval_intents()[-1]["active"]
+            intent = screen.session.approval_intents()[-1]
+            assert intent["active"]
+            assert intent["eligibility"]["candidate_id"] == candidate_id
+            assert intent["eligibility"]["evaluation"]["grounding"]["validation_binding"] == receipt["binding"]
+            assert screen.session.current == parent_snapshot  # approval intent is not publication
             await choose(pilot, screen, 10)
             await submit(app, pilot, {"reviewer": "synthetic-reviewer"})
-            assert screen.session.read()[0]["requirements"][0]["bdd_ready"], screen.query_one("#operation-status", Static).content
+            published, _, published_manifest, published_state = screen.session.read()
+            assert published["requirements"][0]["bdd_ready"], screen.query_one("#operation-status", Static).content
+            assert published["requirements"][0]["human_decision"] == "approved"
+            assert published["requirements"][0]["final_text"] == candidate_text
+            assert published_manifest["rag_ancestry_version"] == 1
+            assert published_state["rag_publication"]["approval_intent_sha256s"]
             await choose(pilot, screen, 11)
             await submit(app, pilot, {"destination": str(export), "format": "all"})
             assert isinstance(app.screen, Details)
@@ -190,11 +281,29 @@ def test_selectable_human_answer_generation_approval_export_resume(review, tmp_p
             assert "narrow" in screen.classes
             await pilot.press("ctrl+s")
             assert isinstance(app.screen, Dashboard)
+            menu = app.screen.query_one("#main-menu", OptionList)
+            menu.highlighted = 1
+            menu.focus()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, SessionsScreen)
+            sessions = app.screen.query_one("#sessions", OptionList)
+            assert sessions.option_count == 1
+            sessions.highlighted = 0
+            sessions.focus()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, SessionScreen)
+            resumed_in_ui = app.screen.session
+            assert resumed_in_ui.current == screen.session.current
     run_journey(journey())
+    session = DemoSession(next(root.glob("session-*")), analyser_factory=factory)
     resumed = DemoSession(session.workspace, analyser_factory=factory)
     assert resumed.read()[0]["requirements"][0]["final_text"] == "The system shall wait for 2 seconds."
     contract = json.loads((export / "c1/validated_requirements.json").read_text())
     assert contract == resumed.read()[0]
+    from c1_requirement_quality.contract import validate_contract_artifact
+    validate_contract_artifact(contract)
     assert (export / "refined_srs.docx").is_file()
     assert (export / "decision_report.json").is_file()
     assert (export / "traceability_report.json").is_file()
@@ -288,6 +397,11 @@ def test_analysis_stage_display_and_review_gate(tmp_path, monkeypatch, size, out
 
 
 def test_import_progress_uses_actual_stage_events_with_injected_models(context, tmp_path, monkeypatch):
+    """Exercise the actual Textual import/preview/mandatory-RAG start route.
+
+    The companion selectable-review UI test uses the same supported import
+    boundary and continues through candidate evidence, publication, and export.
+    """
     from c1_requirement_quality import cli
     from c1_requirement_quality.ml.ml_defect_classifier import EXPERIMENT2_FILES, EXPERIMENT2_LABELS
     from types import SimpleNamespace
@@ -340,6 +454,18 @@ def test_import_progress_uses_actual_stage_events_with_injected_models(context, 
             await pilot.pause()
             await app.workers.wait_for_complete()
             assert isinstance(app.screen, SessionScreen)
+            session = app.screen.session
+            data, _, manifest, _ = session.read()
+            # This test covers import/analysis stage events and provenance. The
+            # selectable-review test above exercises the complete UI journey.
+            assert session.meta["mandatory_rag"] is True
+            assert manifest["rag_policy"] == "c1-initial-rag-v1"
+            assert manifest["sha256"] == hashlib.sha256(original).hexdigest()
+            assert session.source.read_bytes() == original
+            assert data["requirements"][0]["requirement_id"]
+            assert data["requirements"][0]["original_text"] == "The system shall retain logs."
+            assert (session.current.parent / "rag_diagnostics.json").is_file()
+            assert control["analyses"] > 0
             assert app.screen.session.initial_ml_predictions()
             await pilot.press("ctrl+s", "down", "enter")
             await pilot.pause()
@@ -369,6 +495,38 @@ def test_api_failure_retains_review_and_reports_no_success(review, tmp_path):
     run_journey(journey())
     resumed = DemoSession(review[0].workspace, analyser_factory=review[4])
     assert resumed.current.read_bytes() == before and resumed.events == events
+
+
+def test_rag_review_selects_huggingface_as_primary_with_separate_consent(review, tmp_path, monkeypatch):
+    from c1_requirement_quality.qwen_provider import HybridQwenBackend
+    monkeypatch.setattr("c1_requirement_quality.qwen_provider.configuration_status", lambda: {
+        "primary_model": "qwen/qwen3.8-27b",
+        "fallback_model": "Qwen/Qwen2.5-Coder-7B-Instruct:nscale",
+    })
+    captured = {}
+    class FakeBackend:
+        provider = "hf:nscale"
+        model = "Qwen/Qwen2.5-Coder-7B-Instruct:nscale"
+        def verify_availability(self):
+            raise RuntimeError("synthetic route stop before content generation")
+    def selected_backend(cls, manifest, consent, *, progress=None, provider="groq", allow_fallback=True):
+        captured.update(provider=provider, recipients=sorted(consent.recipients),
+                        allow_fallback=allow_fallback, source_sha256=consent.source_sha256)
+        return FakeBackend()
+    monkeypatch.setattr(HybridQwenBackend, "from_environment", classmethod(selected_backend))
+    async def journey():
+        app = C1App(session=review[0], root=tmp_path, analyser_factory=review[4])
+        async with app.run_test(size=(100, 38)) as pilot:
+            screen = app.screen
+            await choose(pilot, screen, 13)
+            assert isinstance(app.screen, ReviewForm)
+            await submit(app, pilot, {"recipients": ["hf:nscale"], "reviewer": "synthetic-reviewer"})
+            assert isinstance(app.screen, SessionScreen)
+    run_journey(journey())
+    assert captured["provider"] == "hf:nscale"
+    assert captured["recipients"] == ["hf:nscale"]
+    assert captured["allow_fallback"] is False
+    assert captured["source_sha256"] == review[0].read()[2]["sha256"]
 
 
 def test_interactive_cli_dispatches_to_textual(monkeypatch):

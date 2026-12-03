@@ -8,7 +8,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
-from c1_requirement_quality.consistency_analyser import analyse_consistency
+from c1_requirement_quality.analysis.consistency_analyser import analyse_consistency
 from c1_requirement_quality.pair_applicability import _pair_id
 from c1_requirement_quality.analysis.consistency_analyser import POLICY_VERSION as ANALYSIS_POLICY
 
@@ -18,7 +18,9 @@ DECISIONS = {"not_applicable", "consistent_within_scope", "conflict_confirmed", 
 
 def review_focus(pair):
     """Advisory ordering only; never assert applicability or clear gate coverage."""
-    from c1_requirement_quality.analysis.consistency_analyser import _numeric_constraint, _literal_numeric_scope
+    from c1_requirement_quality.analysis.consistency_analyser import (
+        _condition_parts, _literal_numeric_scope, _numeric_constraint,
+    )
     outcome = pair["current_deterministic"]
     if outcome["classification"] == "conflict" or pair.get("decision") == "conflict_confirmed":
         return 0, "Confirmed conflict", outcome["explanation"]
@@ -39,6 +41,30 @@ def review_focus(pair):
         return 4, "Reviewed / deterministic consistent", outcome["explanation"]
     ignored = {"the", "a", "an", "shall", "must", "may", "to", "of", "and", "or", "system", "user", "users", "be", "when", "if", "allow"}
     content = [{word.rstrip("s") for word in re.findall(r"[a-z]+", t.casefold()) if word not in ignored} for t in texts]
+    left_core, left_condition = _condition_parts(texts[0])
+    right_core, right_condition = _condition_parts(texts[1])
+    left_scope = " ".join(re.findall(r"[a-z]+", left_condition.casefold()))
+    right_scope = " ".join(re.findall(r"[a-z]+", right_condition.casefold()))
+    core_ignored = ignored - {"allow"}
+    core_left = {word.rstrip("s") for word in re.findall(r"[a-z]+", left_core.casefold()) if word not in core_ignored}
+    core_right = {word.rstrip("s") for word in re.findall(r"[a-z]+", right_core.casefold()) if word not in core_ignored}
+    if left_scope and right_scope and left_scope != right_scope and len(core_left & core_right) >= 2:
+        return 2, "Shared obligation, different stated conditions", (
+            f"Shared explicit obligation terms: {', '.join(sorted(core_left & core_right))}. "
+            f"Conditions differ ({left_scope!r} / {right_scope!r}); applicability and overlap are unverified. "
+            "This is a review-priority hint only, not a conflict or non-applicability finding.")
+    actors = [re.search(r"\b(?:the|a|an)\s+(system|administrator|admin|user|student|adviser|advisor|staff|customer|guest)\b", t, re.I)
+              for t in texts]
+    if (all(actors) and actors[0].group(1).casefold() != actors[1].group(1).casefold()
+            and len(core_left & core_right) >= 2):
+        return 2, "Shared obligation, different named actors", (
+            f"The texts name {actors[0].group(1)!r} and {actors[1].group(1)!r} and share explicit terms "
+            f"({', '.join(sorted(core_left & core_right))}). Actor relationship and applicability are unverified; "
+            "this hint does not classify the pair.")
+    applicability = outcome.get("applicability", {})
+    if (outcome["classification"] == "unassessed"
+            and applicability.get("status") == "potentially_related"):
+        return 2, "Potentially related; analysis incomplete", applicability["reason"]
     if len(content[0] & content[1]) >= 2:
         return 2, "Related obligations, verification incomplete", outcome["explanation"]
     return 3, "Unassessed coverage", outcome["explanation"]

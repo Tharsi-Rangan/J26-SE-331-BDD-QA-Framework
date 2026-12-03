@@ -66,6 +66,22 @@ if (Test-Path -LiteralPath $c1TestBase) { throw "Choose a new test directory" }
 Each invocation must use a new base: pytest clears an explicitly supplied
 `--basetemp` before running. Never point it at saved sessions or research data.
 
+If setup fails with `PermissionError: [WinError 5]` for
+`AppData\Local\Temp\pytest-of-<username>`, pytest cannot access its shared
+temporary directory. Tests using `tmp_path` will fail before their bodies run.
+Use a fresh directory under the git-ignored `.pytest-tmp/` instead. From the
+**repository root**, run the full C1 suite with:
+
+```powershell
+$c1TestBase = Join-Path (Get-Location).Path (".pytest-tmp\p-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+if (Test-Path -LiteralPath $c1TestBase) { throw "Choose a new test directory" }
+.\packages\c1-requirement-quality\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider --basetemp $c1TestBase packages/c1-requirement-quality/tests
+```
+
+This bypasses the inaccessible system temporary directory. Disabling pytest's
+cache also avoids access errors from an existing `.pytest_cache/`; it does not
+disable any tests. Generate a new base for every invocation, including retries.
+
 ### DOCX requirement classification
 
 DOCX paragraph and table candidates use statement meaning, section context and

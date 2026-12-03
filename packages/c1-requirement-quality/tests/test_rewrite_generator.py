@@ -102,6 +102,31 @@ def test_generates_candidates_when_srs_evidence_supports_substitution(verified_l
     assert any("shall" in c["text"] for c in req_out["ranked_candidates"])
 
 
+def test_ungrounded_experimental_proposal_is_revalidated_and_cannot_be_contract_published(verified_legacy):
+    srs = "The service shall retain records for 30 days."
+    req = _req("REQ-EX-999", srs, defects=[{"type": "vague", "detector": "rule", "explanation": "synthetic"}])
+    artifact = _minimal_artifact([req])
+    seen_evidence = []
+
+    class ProposalBackend:
+        model_name = "deterministic-test-double-v1"
+        def generate(self, requirement_text, defects, evidence_chunks, clarification_answers, *, max_candidates=3):
+            seen_evidence.append(list(evidence_chunks))
+            return [{"text": "The service shall retain records for 90 days.", "strategy": "test-addition"}]
+
+    sidecar = generate_candidate_suggestions(artifact, srs, backend=ProposalBackend(),
+        workflow_context=verified_legacy(artifact, srs), experimental_ungrounded=True)
+    assert sidecar["contract"] == "c1.experimental-ungrounded-proposals"
+    assert sidecar["experimental"]["evidence_context_provided_to_generator"] is False
+    assert sidecar["experimental"]["publication_allowed"] is False
+    assert seen_evidence == [[]]
+    req_result = sidecar["requirements"][0]
+    assert req_result["ranked_candidates"] == []
+    assert req_result["rejected_candidates"]
+    with pytest.raises(ValueError, match="C1 contract validation failed"):
+        _validate_contract_artifact(sidecar)
+
+
 # T-02: All generated candidates have distinct texts
 def test_all_generated_candidates_have_different_texts(verified_legacy):
     srs = "The service shall respond within 2 seconds. The service may respond quickly within 2 seconds."
@@ -152,7 +177,12 @@ def test_quality_regression_candidate_is_rejected(verified_legacy):
 
     req_out = sidecar["requirements"][0]
     assert len(req_out["ranked_candidates"]) == 0
-    assert any(c["rejected_reason"] == "quality_regression" for c in req_out["rejected_candidates"])
+    rejected = next(c for c in req_out["rejected_candidates"] if c["rejected_reason"] == "quality_regression")
+    assert rejected["evaluation"]["quality_check"] == "fail"
+    assert rejected["evaluation"]["grounding"]
+    assert rejected["consistency"] == {"status": "not_evaluated", "reason": "mandatory_quality_gate_failed"}
+    assert rejected["bdd_readiness"] == {"status": "not_evaluated", "reason": "mandatory_quality_gate_failed"}
+    assert rejected["eligible"] is False
 
 
 # T-05: Tier 2 open questions block generation
@@ -495,6 +525,127 @@ def test_rag_candidate_validation_rejected_before_generation(verified_legacy):
     artifact = _minimal_artifact([req])
     with pytest.raises(ValueError, match="only lexical"):
         generate_candidate_suggestions(artifact, srs, grounding_mode="rag", workflow_context=verified_legacy(artifact, srs))
+
+
+@pytest.mark.parametrize("count", [1, 2, 3])
+def test_generation_candidate_cap_is_bounded_and_forwarded(verified_legacy, count):
+    class RecordingBackend:
+        def __init__(self):
+            self.requested = None
+
+        def generate(self, text, defects, evidence_chunks, clarification_answers, *, max_candidates=3):
+            self.requested = max_candidates
+            return []
+
+    srs = "The system shall respond quickly."
+    req = _req("REQ-EX-001", srs)
+    artifact = _minimal_artifact([req])
+    backend = RecordingBackend()
+    sidecar = generate_candidate_suggestions(
+        artifact, srs, backend=backend, max_candidates=count,
+        workflow_context=verified_legacy(artifact, srs),
+    )
+    assert backend.requested == count
+    assert sidecar["generator"]["max_candidates_requested"] == count
+    assert sidecar["generator"]["generation_configuration"]["max_candidates"] == count
+    assert sidecar["generator"]["runtime_seconds"] >= 0
+    assert sidecar["requirements"][0]["generation"]["status"] == "no_candidate"
+    assert sidecar["requirements"][0]["generation"]["requested_candidate_count"] == count
+    assert sidecar["requirements"][0]["generation"]["actual_candidate_count_returned"] == 0
+
+
+def test_generation_failure_is_recorded_without_exception_payload(verified_legacy):
+    class FailingBackend:
+        model = "synthetic-model-v1"
+        generation_prompt_template = "synthetic prompt"
+        def generate(self, *args, **kwargs):
+            raise RuntimeError("secret payload must not be recorded")
+
+    srs = "The system shall respond quickly."
+    artifact = _minimal_artifact([_req("REQ-EX-001", srs)])
+    sidecar = generate_candidate_suggestions(artifact, srs, backend=FailingBackend(),
+        workflow_context=verified_legacy(artifact, srs))
+    metadata = sidecar["generator"]
+    assert metadata["failures"][0]["failure_type"] == "RuntimeError"
+    assert "secret payload" not in str(metadata)
+    assert metadata["generation_configuration"]["model_version"] == "synthetic-model-v1"
+    assert metadata["prompt_provenance"]["prompt_sha256"]
+    observation = sidecar["requirements"][0]["generation"]
+    assert observation["status"] == "failed" and observation["actual_candidate_count_returned"] is None
+    assert observation["failure_code"] == "RuntimeError"
+    assert sidecar["requirements"][0]["ranked_candidates"] == []
+
+
+def test_ungrounded_provider_failure_is_not_misreported_as_empty_output(verified_legacy):
+    class FailingBackend:
+        generation_kind = "api_llm"
+        def generate(self, *args, **kwargs):
+            raise RuntimeError("secret provider detail")
+
+    srs = "The system shall respond quickly."
+    artifact = _minimal_artifact([_req("REQ-EX-001", srs)])
+    sidecar = generate_candidate_suggestions(artifact, srs, backend=FailingBackend(),
+        experimental_ungrounded=True, workflow_context=verified_legacy(artifact, srs))
+    row = sidecar["requirements"][0]
+    assert row["generation"]["status"] == "failed"
+    assert row["generation"]["actual_candidate_count_returned"] is None
+    assert sidecar["generator"]["failures"][0]["failure_type"] == "RuntimeError"
+    assert "secret provider detail" not in str(sidecar)
+    assert sidecar["experimental"]["approval_allowed"] is False
+    assert sidecar["experimental"]["publication_allowed"] is False
+
+
+def test_backend_overproduction_is_a_recorded_failure_not_silent_truncation(verified_legacy):
+    class OverproducingBackend:
+        def generate(self, *args, **kwargs):
+            return [{"text": "The system shall retain logs.", "source_evidence": {}},
+                    {"text": "The system must retain logs.", "source_evidence": {}}]
+    srs = "The system shall retain logs."
+    artifact = _minimal_artifact([_req("REQ-EX-001", srs)])
+    sidecar = generate_candidate_suggestions(artifact, srs, backend=OverproducingBackend(),
+        max_candidates=1, workflow_context=verified_legacy(artifact, srs))
+    req = sidecar["requirements"][0]
+    assert req["generation"]["status"] == "failed"
+    assert req["generation"]["failure_code"] == "ValueError"
+    assert req["generation"]["actual_candidate_count_returned"] is None
+    assert req["ranked_candidates"] == [] and req["rejected_candidates"] == []
+
+
+@pytest.mark.parametrize("count", [0, 4, True, 1.5])
+def test_generation_candidate_cap_rejects_invalid_values(verified_legacy, count):
+    srs = "The system shall respond quickly."
+    req = _req("REQ-EX-001", srs)
+    artifact = _minimal_artifact([req])
+    with pytest.raises(ValueError, match="integer from 1 through 3"):
+        generate_candidate_suggestions(
+            artifact, srs, max_candidates=count,
+            workflow_context=verified_legacy(artifact, srs),
+        )
+
+
+def test_cli_forwards_max_candidate_setting(monkeypatch):
+    import c1_requirement_quality.rewrite_generator as generator
+
+    calls = []
+    monkeypatch.setattr(generator, "generate_candidates_run",
+                        lambda *args, **kwargs: calls.append((args, kwargs)))
+    assert main([
+        "generate-candidates", "--in", "validated.json", "--srs", "source.txt",
+        "--out", "candidates.json", "--max-candidates", "1",
+    ]) == 0
+    assert calls[0][1]["max_candidates"] == 1
+
+
+def test_experimental_ungrounded_cli_uses_same_generator_with_isolation_flag(monkeypatch):
+    import c1_requirement_quality.rewrite_generator as generator
+
+    calls = []
+    monkeypatch.setattr(generator, "generate_candidates_run",
+                        lambda *args, **kwargs: calls.append((args, kwargs)))
+    assert main(["experimental-ungrounded-proposals", "--in", "validated.json", "--srs", "source.txt",
+                 "--out", "experimental.json", "--max-candidates", "3"]) == 0
+    assert calls[0][1]["experimental_ungrounded"] is True
+    assert calls[0][1]["max_candidates"] == 3
 
 
 # T-23: Human-confirmed substitution is NOT rejected due to SRS absence

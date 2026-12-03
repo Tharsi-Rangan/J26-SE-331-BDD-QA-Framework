@@ -1317,53 +1317,76 @@ class Wizard:
 
     def generate_candidates_groq(self, session, requirement_id=None):
         self.tell("\n" + "=" * 70)
-        self.tell("Optional Cloud Candidate Rewrite Suggestions (Groq / Qwen)")
+        self.tell("Optional Cloud Candidate Rewrite Suggestions (Groq / Hugging Face)")
         self.tell("=" * 70)
         self.tell("Notice:")
         self.tell("  - This feature is optional, disabled by default, and accesses an external API.")
-        self.tell("  - Transmits requirement text, defects, and clarification answers to Groq Cloud.")
+        self.tell("  - Transmits minimized requirement context only to the provider you select.")
         self.tell("  - The full SRS document is NOT transmitted; only relevant excerpts are sent.")
-        self.tell("  - Cloud usage is subject to Groq rate limits, provider terms, and potential charges.")
+        self.tell("  - Cloud usage is subject to provider rate limits, terms, and potential charges.")
         self.tell("  - Model proposals are strictly untrusted candidate rewrites.")
         self.tell("  - Every proposal is validated through deterministic quality, grounding,")
         self.tell("    consistency, and BDD readiness checks. Candidates remain PROPOSED until explicit human review.")
         self.tell("-" * 70)
 
-        choice = self.menu(
-            "Generate rewrite proposals using Groq Cloud API?",
-            ["Confirm: Send request to Groq Cloud", "Cancel (Back)"],
-        )
-        if choice != 1:
+        from c1_requirement_quality.qwen_provider import configuration_status
+        provider_status = configuration_status()
+        providers = ["Groq · " + provider_status["primary_model"]]
+        hf_configured = ":" in provider_status["fallback_model"]
+        if hf_configured:
+            providers.append("Hugging Face · " + provider_status["fallback_model"])
+        choice = self.menu("Select one provider for this request; no fallback will occur.", providers + ["Cancel (Back)"])
+        if choice == len(providers) + 1:
             self.tell("Rewrite suggestion request cancelled. No data transmitted.")
             return []
+        recipient = "groq" if choice == 1 else "hf:" + provider_status["fallback_model"].rsplit(":", 1)[1]
+        provider_label = "Groq" if recipient == "groq" else "Hugging Face"
 
         backend = self.groq_backend
-        if backend is None:
+        backend_provider = getattr(backend, "provider", getattr(getattr(backend, "primary", None), "provider", "groq"))
+        if backend is None or backend_provider != recipient:
             try:
                 from c1_requirement_quality.qwen_provider import HybridQwenBackend, ExternalConsent
                 manifest = session.read()[2]
                 backend = HybridQwenBackend.from_environment(manifest, ExternalConsent(
-                    manifest["sha256"], frozenset({"groq"}), True, "rewrites"))
+                    manifest["sha256"], frozenset({recipient}), True, "rewrites"),
+                    provider=recipient, allow_fallback=False)
             except Exception as err:
-                self.tell(f"Groq configuration unavailable: {err}")
+                self.tell(f"{provider_label} configuration unavailable: {err}")
                 return []
 
         from .rewrite_generator import generate_candidates_run
 
         path = session.workspace / "sidecars" / ("wizard-groq-" + uuid.uuid4().hex + ".json")
         model_name = getattr(backend, "model", "qwen/qwen3.8-27b")
-        self.tell(f"Generating candidate rewrites with Groq ({model_name})...")
+        self.tell(f"Generating candidate rewrites with {provider_label} ({model_name})...")
         try:
             with redirect_stdout(io.StringIO()):
                 if isinstance(session, DemoSession) and session.read()[2].get("rag_policy"):
                     if hasattr(backend, "verify_availability"):
                         backend.verify_availability()
                     result = session.generate_review_candidates([requirement_id] if requirement_id else None, backend=backend)
-                    return [(item["requirement_id"], c) for item in result["requirements"] for c in item["ranked_candidates"]]
+                    suggestions = []
+                    failures = {failure.get("requirement_id"): failure
+                                for failure in result.get("generator", {}).get("failures", [])}
+                    for item in result["requirements"]:
+                        generation = item.get("generation", {})
+                        failure = failures.get(item["requirement_id"])
+                        if generation.get("status") == "failed" or failure:
+                            attempts = generation.get("provider_attempts", [])
+                            attempt = attempts[-1] if attempts else {}
+                            detail = (attempt.get("category") or generation.get("failure_code")
+                                      or (failure or {}).get("failure_type") or "provider operation failed")
+                            if attempt.get("http_status") is not None:
+                                detail += " HTTP " + str(attempt["http_status"])
+                            self.tell(f"{provider_label} candidate generation failed: {detail}")
+                        suggestions.extend((item["requirement_id"], candidate)
+                            for candidate in item["ranked_candidates"])
+                    return suggestions
                 generate_candidates_run(session.current, session.source, path, backend=backend,
                                         requirement_ids=[requirement_id] if requirement_id else None)
         except Exception as err:
-            self.tell(f"Groq candidate generation failed: {err}")
+            self.tell(f"{provider_label} candidate generation failed: {err}")
             return []
 
         if not path.is_file():
@@ -1392,7 +1415,7 @@ class Wizard:
             if new_items:
                 self.tell(f"Loaded {len(new_items)} candidate suggestion(s) into review.")
             else:
-                self.tell("No viable candidates were produced by Groq for this selection.")
+                self.tell(f"No viable candidates were produced by {provider_label} for this selection.")
             return new_items
         except Exception as err:
             self.tell(f"Unable to load candidate sidecar: {err}")

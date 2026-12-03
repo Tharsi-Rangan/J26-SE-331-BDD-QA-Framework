@@ -1,0 +1,1 @@
+study_id,dataset_id,dataset_version,source_document_id,source_sha256,split,requirement_id,condition_code,base_config_sha256,generation_budget,runtime_seconds,generation_status,candidate_ids,eligible_candidate_ids,diagnostic_candidate_ids,rejected_candidate_ids,failure_code,artifact_sha256

@@ -15,7 +15,7 @@ from c1_requirement_quality.lexical_patterns import COMPARISON_TOKEN_PATTERN
 
 
 _TOKEN = COMPARISON_TOKEN_PATTERN
-POLICY_VERSION = "deterministic-consistency-policy-definitions-v2"
+POLICY_VERSION = "deterministic-consistency-policy-definitions-v3"
 _NUMBER_WORDS = dict(zip(
     "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty".split(),
     range(21), strict=True,
@@ -28,7 +28,7 @@ _BETWEEN = re.compile(
 )
 _BOUND = re.compile(
     r"(?P<operator>at\s+least|no\s+less\s+than|greater\s+than|more\s+than|"
-    r"at\s+most|no\s+more\s+than|less\s+than|under|over|minimum(?:\s+of)?|"
+    r"at\s+most|no\s+more\s+than|up\s+to|less\s+than|under|over|minimum(?:\s+of)?|"
     rf"maximum(?:\s+of)?|>=|<=|>|<)\s*(?P<value>{_VALUE})"
     r"(?:\s*(?P<unit>%|[a-zA-Z]+))?", re.IGNORECASE,
 )
@@ -63,6 +63,63 @@ _OPPOSING_ACTIONS = {
     "enable": ("enable", 1), "disable": ("enable", -1),
     "accept": ("accept", 1), "reject": ("accept", -1),
     "include": ("include", 1), "exclude": ("include", -1),
+}
+_OPPOSITE_STATES = {
+    "active": "inactive", "inactive": "active",
+    "enabled": "disabled", "disabled": "enabled",
+    "valid": "invalid", "invalid": "valid",
+    "open": "closed", "closed": "open",
+    "present": "absent", "absent": "present",
+    "authenticated": "unauthenticated", "unauthenticated": "authenticated",
+    "connected": "disconnected", "disconnected": "connected",
+    "available": "unavailable", "unavailable": "available",
+    "approved": "unapproved", "unapproved": "approved",
+    "locked": "unlocked", "unlocked": "locked",
+}
+_CONDITION_STATE = re.compile(
+    r"^(?P<subject>(?:(?:the|a|an)\s+)?[a-z][a-z0-9_-]*(?:\s+[a-z][a-z0-9_-]*){0,2})\s+"
+    r"(?P<verb>is|are)\s+(?P<state>" + "|".join(sorted(_OPPOSITE_STATES, key=len, reverse=True)) + r")$",
+    re.IGNORECASE,
+)
+_CHANNELS = {
+    "email": re.compile(r"\b(?:e-?mail)\b", re.I),
+    "sms": re.compile(r"\b(?:sms|text\s+message(?:s)?)\b", re.I),
+    "push": re.compile(r"\bpush\s+notifications?\b", re.I),
+}
+_ONLY_CHANNEL = re.compile(
+    r"\b(?P<channel>e-?mail|sms|text\s+messages?|push\s+notifications?)\s+"
+    r"is\s+the\s+only\s+approved\s+outbound\s+notification\s+channel\b", re.I,
+)
+_RESERVE_SLOT = re.compile(
+    r"\b(?P<action>reserve|book)\s+(?P<count>one|1)\s+(?:available\s+)?appointment\s+slot\b", re.I,
+)
+_RESERVE_MULTIPLE = re.compile(
+    rf"\b(?P<action>reserve|book)\s+up\s+to\s+(?P<count>{_VALUE})\s+future\s+appointments\s+at\s+once\b", re.I,
+)
+_MEASURED_RESPONSE = re.compile(r"\b(?:respond|response)\b.{0,80}\b(?:within|under|less\s+than)\s+\d+(?:\.\d+)?\s*(?:seconds?|secs?)\b", re.I)
+_QUALITATIVE_BUSY_PERFORMANCE = re.compile(r"\b(?:fast|quick|responsive|reliable)\b.{0,80}\b(?:busy|peak|high[- ]load)\s+(?:periods?|times?)\b", re.I)
+_ACTOR_TERMS = {
+    "student": "student", "students": "student", "adviser": "adviser", "advisers": "adviser",
+    "advisor": "adviser", "advisors": "adviser", "administrator": "administrator",
+    "administrators": "administrator", "admin": "administrator", "user": "user", "users": "user",
+    "guest": "guest", "guests": "guest", "staff": "staff", "customer": "customer", "customers": "customer",
+}
+_ACTION_TERMS = {
+    "allow": "allow", "allows": "allow", "permit": "allow", "permits": "allow",
+    "deny": "deny", "denies": "deny", "prohibit": "deny", "prohibits": "deny",
+    "reserve": "reserve", "reserves": "reserve", "book": "reserve", "books": "reserve",
+    "send": "send", "sends": "send", "notify": "notify", "notifies": "notify",
+    "display": "display", "displays": "display", "show": "display", "shows": "display",
+    "create": "create", "creates": "create", "modify": "modify", "modifies": "modify",
+    "remove": "remove", "removes": "remove", "view": "view", "views": "view",
+    "export": "export", "exports": "export", "store": "store", "stores": "store",
+    "delete": "delete", "deletes": "delete", "record": "record", "records": "record",
+    "respond": "respond", "responds": "respond", "deactivate": "deactivate", "deactivates": "deactivate",
+}
+_APPLICABILITY_STOP = {
+    "the", "a", "an", "shall", "must", "should", "may", "can", "not", "no", "never",
+    "system", "service", "application", "and", "or", "to", "of", "for", "in", "on", "at", "by", "with",
+    "when", "if", "unless", "is", "are", "be", "their", "its", "this", "that", "same", "other",
 }
 
 
@@ -112,7 +169,7 @@ def _bound_for(operator: str, value: float) -> tuple[float | None, bool, float |
         return value, True, None, False
     if op in {"greater than", "more than", "over", ">"}:
         return value, False, None, False
-    if op in {"at most", "no more than", "maximum", "maximum of", "<="}:
+    if op in {"at most", "no more than", "up to", "maximum", "maximum of", "<="}:
         return None, False, value, True
     return None, False, value, False
 
@@ -202,6 +259,92 @@ def _polarity_core(text: str) -> tuple[tuple[str, ...], int]:
     return tuple(raw_tokens), polarity
 
 
+def _condition_state(text: str) -> dict[str, Any] | None:
+    """Recognize only a finite set of explicit, complementary if/when states."""
+    marker = re.search(r"\b(?P<kind>if|when)\b", text, re.I)
+    if marker is None:
+        return None
+    end = re.search(r"[,.!?;]", text[marker.end():])
+    condition_end = marker.end() + end.start() if end else len(text)
+    condition = text[marker.end():condition_end].strip()
+    match = _CONDITION_STATE.fullmatch(condition)
+    if match is None:
+        return None
+    return {
+        "kind": marker["kind"].casefold(),
+        "subject": " ".join(match["subject"].casefold().split()),
+        "verb": match["verb"].casefold(),
+        "state": match["state"].casefold(),
+        "span": _span(text, marker.start(), condition_end),
+    }
+
+
+def _conditions_are_disjoint(left: str, right: str) -> bool:
+    a, b = _condition_state(left), _condition_state(right)
+    return bool(a and b and a["kind"] == b["kind"] and a["subject"] == b["subject"]
+                and a["verb"] == b["verb"] and _OPPOSITE_STATES[a["state"]] == b["state"])
+
+
+def _channel_kind(text: str) -> tuple[str, Mapping[str, Any]] | None:
+    for channel, pattern in _CHANNELS.items():
+        match = pattern.search(text)
+        if match:
+            return channel, _span(text, match.start(), match.end())
+    return None
+
+
+def _exclusive_channel_pair(left_text: str, right_text: str) -> tuple[Mapping[str, Any], Mapping[str, Any]] | None:
+    """Find an explicit exclusive-channel policy opposed by a different send/notify action."""
+    for policy_text, action_text in ((left_text, right_text), (right_text, left_text)):
+        policy = _ONLY_CHANNEL.search(policy_text)
+        action = re.search(r"\b(?:send|deliver|dispatch|notify)\b", action_text, re.I)
+        action_channel = _channel_kind(action_text)
+        if policy is None or action is None or action_channel is None:
+            continue
+        policy_channel_text = policy["channel"].casefold()
+        policy_channel = "email" if "mail" in policy_channel_text else "sms" if policy_channel_text in {"sms", "text message", "text messages"} else "push"
+        if policy_channel == action_channel[0]:
+            continue
+        policy_span = _span(policy_text, policy.start(), policy.end())
+        action_span = action_channel[1]
+        return (policy_span, action_span) if policy_text == left_text else (action_span, policy_span)
+    return None
+
+
+def _potential_pair_pattern(left: Mapping[str, Any], right: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Return evidence-backed ambiguity signals; never promote them to confirmed conflicts."""
+    left_text, right_text = str(left["text"]), str(right["text"])
+    channel_evidence = _exclusive_channel_pair(left_text, right_text)
+    if channel_evidence:
+        return {
+            "explanation": "Potential cross-requirement channel conflict: one requirement requires a channel that differs from the explicitly exclusive approved outbound channel. Shared pilot applicability is not established; human review is required.",
+            "evidence": channel_evidence,
+            "comparison_kind": "exclusive_notification_channel",
+        }
+    for booking_text, peer_text in ((left_text, right_text), (right_text, left_text)):
+        one = _RESERVE_SLOT.search(booking_text)
+        many = _RESERVE_MULTIPLE.search(peer_text)
+        if one and many and re.search(r"\bstudent\b", booking_text, re.I) and re.search(r"\bstudent\b", peer_text, re.I):
+            booking_span, multiple_span = _span(booking_text, one.start(), one.end()), _span(peer_text, many.start(), many.end())
+            return {
+                "explanation": "Potentially related reservation limits: one appointment slot per reservation and a maximum number of future appointments at once may describe different scopes. Their compatibility is not inferred; human review is required.",
+                "evidence": (booking_span, multiple_span) if booking_text == left_text else (multiple_span, booking_span),
+                "comparison_kind": "reservation_cardinality_scope",
+            }
+    for measured_text, qualitative_text in ((left_text, right_text), (right_text, left_text)):
+        measured = _MEASURED_RESPONSE.search(measured_text)
+        qualitative = _QUALITATIVE_BUSY_PERFORMANCE.search(qualitative_text)
+        if measured and qualitative and re.search(r"\b(?:search(?:es)?|requests?)\b", measured_text, re.I):
+            measured_span = _span(measured_text, measured.start(), measured.end())
+            qualitative_span = _span(qualitative_text, qualitative.start(), qualitative.end())
+            return {
+                "explanation": "Potentially related performance statements: a measured response-time requirement and a qualitative busy-period performance requirement may overlap, but no equivalence or shared threshold is established; human review is required.",
+                "evidence": (measured_span, qualitative_span) if measured_text == left_text else (qualitative_span, measured_span),
+                "comparison_kind": "measured_qualitative_performance_scope",
+            }
+    return None
+
+
 def _pair_result(left: Mapping[str, Any], right: Mapping[str, Any]) -> dict[str, Any]:
     left_id, right_id = str(left["requirement_id"]), str(right["requirement_id"])
     left_text, right_text = str(left["text"]), str(right["text"])
@@ -250,6 +393,10 @@ def _pair_result(left: Mapping[str, Any], right: Mapping[str, Any]) -> dict[str,
     left_numeric, right_numeric = _numeric_constraint(left_text), _numeric_constraint(right_text)
     if left_numeric and right_numeric and _numeric_core(left_text, left_numeric) == _numeric_core(right_text, right_numeric):
         if left_condition != right_condition:
+            if _conditions_are_disjoint(left_text, right_text):
+                return _result(left_id, right_id, "consistent",
+                    "The same explicit numeric attribute is constrained under complementary, mutually exclusive states; the bounds apply to disjoint conditions.",
+                    _span(left_text, 0, len(left_text)), _span(right_text, 0, len(right_text)))
             return _result(left_id, right_id, "unassessed", "Numeric constraints have different or unmatched conditions; overlap is not established.", left_numeric["span"], right_numeric["span"])
         if left_numeric["unit"] is None or right_numeric["unit"] is None or left_numeric["unit"] != right_numeric["unit"]:
             return _result(left_id, right_id, "potential_conflict", "The same apparent attribute has numeric constraints with missing or different units; compatibility cannot be determined.", left_numeric["span"], right_numeric["span"])
@@ -261,11 +408,22 @@ def _pair_result(left: Mapping[str, Any], right: Mapping[str, Any]) -> dict[str,
     right_polarity_core, right_polarity = _polarity_core(right_text)
     if left_polarity_core and left_polarity_core == right_polarity_core:
         if left_condition != right_condition:
+            if _conditions_are_disjoint(left_text, right_text):
+                left_state, right_state = _condition_state(left_text), _condition_state(right_text)
+                return _result(left_id, right_id, "consistent",
+                    "The obligations apply under explicitly complementary states of the same condition subject; the opposite scopes are mutually exclusive.",
+                    left_state["span"], right_state["span"])
             return _result(left_id, right_id, "unassessed", "The obligations have different conditions or scopes; the analyzer cannot establish whether they overlap.", left_evidence, right_evidence)
         if left_polarity != right_polarity:
             return _result(left_id, right_id, "conflict", "The requirements state the same obligation under the same condition with explicit opposite grammatical negation or a supported opposing action verb.", left_evidence, right_evidence)
         return _result(left_id, right_id, "consistent", "The requirements state the same explicitly worded obligation and condition.", left_evidence, right_evidence)
 
+    potential = _potential_pair_pattern(left, right)
+    if potential:
+        result = _result(left_id, right_id, "potential_conflict", potential["explanation"],
+                         potential["evidence"][0], potential["evidence"][1])
+        result["comparison_kind"] = potential["comparison_kind"]
+        return result
     return _result(left_id, right_id, "unassessed", "No supported comparison rule matched both requirements; no consistency conclusion is inferred.", None, None)
 
 
@@ -311,7 +469,11 @@ def analyse_consistency(requirements: Sequence[Mapping[str, Any]]) -> dict[str, 
         seen.add(requirement_id)
         normalized.append({"requirement_id": requirement_id, "text": text})
 
-    pairs = [_pair_result(left, right) for left, right in itertools.combinations(normalized, 2)]
+    pairs = []
+    for left, right in itertools.combinations(normalized, 2):
+        pair = _pair_result(left, right)
+        pair["applicability"] = _pair_applicability(left, right, pair)
+        pairs.append(pair)
     incomplete = not normalized or any(pair["analysis_state"] == "unassessed" for pair in pairs)
     return {
         "policy_version": POLICY_VERSION,
@@ -320,6 +482,69 @@ def analyse_consistency(requirements: Sequence[Mapping[str, Any]]) -> dict[str, 
         "pairs_analyzed": sum(pair["analysis_state"] == "analyzed" for pair in pairs),
         "pairs_unassessed": sum(pair["analysis_state"] == "unassessed" for pair in pairs),
         "pairs": pairs,
+    }
+
+
+def _pair_applicability(left: Mapping[str, str], right: Mapping[str, str], outcome: Mapping[str, Any]) -> dict[str, Any]:
+    """Separate pair relevance evidence from consistency conclusions.
+
+    Automatic output is limited to potentially-related or insufficient-evidence.
+    Only a source-bound human review can establish not-applicable.
+    """
+    texts = [left["text"], right["text"]]
+    if outcome["classification"] != "unassessed":
+        status = "potentially_related"
+        reason = f"A supported {outcome['classification']} comparison rule matched these requirements."
+        signals = [str(outcome.get("comparison_kind", outcome["classification"]))]
+    else:
+        features = []
+        for text in texts:
+            tokens = set(_tokens(text))
+            actors = {_ACTOR_TERMS[token] for token in tokens if token in _ACTOR_TERMS}
+            actions = {_ACTION_TERMS[token] for token in tokens if token in _ACTION_TERMS}
+            objects = {token for token in tokens if token not in _APPLICABILITY_STOP
+                       and token not in _ACTOR_TERMS and token not in _ACTION_TERMS
+                       and not token.isdigit()}
+            _, condition = _condition_parts(text)
+            conditions = set(condition.split()) - _APPLICABILITY_STOP
+            numeric = _numeric_constraint(text)
+            features.append({"actors": actors, "actions": actions, "objects": objects,
+                             "conditions": conditions, "unit": numeric["unit"] if numeric else None})
+        actor_overlap = features[0]["actors"] & features[1]["actors"]
+        action_overlap = features[0]["actions"] & features[1]["actions"]
+        object_overlap = features[0]["objects"] & features[1]["objects"]
+        condition_overlap = features[0]["conditions"] & features[1]["conditions"]
+        shared = sorted(object_overlap)
+        same_numeric_unit = bool(features[0]["unit"] and features[0]["unit"] == features[1]["unit"])
+        if ((action_overlap and object_overlap) or (action_overlap and actor_overlap and len(object_overlap) >= 2)
+                or (condition_overlap and len(condition_overlap) >= 2 and object_overlap)
+                or (same_numeric_unit and object_overlap)):
+            status = "potentially_related"
+            signals = []
+            if actor_overlap:
+                signals.append("actor:" + ",".join(sorted(actor_overlap)))
+            if action_overlap:
+                signals.append("action:" + ",".join(sorted(action_overlap)))
+            if shared:
+                signals.append("object_or_feature:" + ",".join(shared))
+            if condition_overlap:
+                signals.append("condition:" + ",".join(sorted(condition_overlap)))
+            if same_numeric_unit:
+                signals.append("numeric_unit:" + str(features[0]["unit"]))
+            reason = "Explicit actor, action, object/feature, condition, or numeric evidence suggests this pair may share scope; no consistency verdict is established."
+        else:
+            status = "insufficient_evidence"
+            reason = "Extracted actor/action/object/condition/numeric signals do not establish a meaningful comparison scope; this is not a finding of non-applicability."
+            signals = []
+    return {
+        "status": status,
+        "reason": reason,
+        "signals": signals,
+        "evidence": [
+            {"requirement_id": row["requirement_id"], "start_offset": 0,
+             "end_offset": len(row["text"]), "text": row["text"]}
+            for row in (left, right)
+        ],
     }
 
 

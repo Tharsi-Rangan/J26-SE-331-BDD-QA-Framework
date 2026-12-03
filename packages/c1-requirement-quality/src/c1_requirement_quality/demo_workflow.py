@@ -908,11 +908,66 @@ class DemoSession:
             generation_kind = getattr(generator, "generation_kind", None)
             def __init__(self):
                 self.index = 0
+                self.request_attempts = []
+            @property
+            def attempts(self):
+                attempts = getattr(generator, "attempts", None)
+                return attempts if isinstance(attempts, list) else self.request_attempts
+            def generation_configuration(self, max_candidates):
+                getter = getattr(generator, "generation_configuration", None)
+                if callable(getter):
+                    config = getter(max_candidates)
+                else:
+                    config = {"backend": generator.__class__.__name__,
+                              "generation_kind": getattr(generator, "generation_kind", "deterministic"),
+                              "model_version": next((getattr(generator, key) for key in
+                                  ("model", "model_name", "model_id")
+                                  if isinstance(getattr(generator, key, None), str)), None),
+                              "configured_model_identifier": next((getattr(generator, key) for key in
+                                  ("model", "model_name", "model_id")
+                                  if isinstance(getattr(generator, key, None), str)), None),
+                              "model_revision": None, "temperature": getattr(generator, "temperature", None),
+                              "timeout_seconds": getattr(generator, "timeout", None),
+                              "max_output_tokens": getattr(generator, "max_output_tokens", None),
+                              "max_candidates": max_candidates, "validation_policy": "current-c1-candidate-validation"}
+                if not isinstance(config, dict):
+                    raise ValueError("Wrapped generation backend returned invalid configuration metadata")
+                return {**config, "backend": config.get("backend", generator.__class__.__name__),
+                        "workflow_adapter": "DemoSession.RegisteredBackend"}
+            def prompt_provenance(self, max_candidates):
+                getter = getattr(generator, "prompt_provenance", None)
+                if callable(getter):
+                    return getter(max_candidates)
+                from c1_requirement_quality.rewrite_generator import _generation_metadata
+                return _generation_metadata(generator, max_candidates)[1]
             def generate(self, *args, **kwargs):
-                generate = getattr(generator, "generate_multiple", generator.generate)
-                proposals = generate(*args, **kwargs)[:3]
                 rid = generation_ids[self.index]
                 self.index += 1
+                before = len(self.attempts) if isinstance(self.attempts, list) else 0
+                generate = getattr(generator, "generate", None)
+                if not callable(generate):
+                    generate = getattr(generator, "generate_multiple")
+                try:
+                    proposals = generate(*args, **kwargs)
+                except Exception:
+                    if not isinstance(getattr(generator, "attempts", None), list):
+                        config = self.generation_configuration(kwargs.get("max_candidates", 3))
+                        self.request_attempts.append({"provider": config.get("provider"),
+                            "model": config.get("configured_model_identifier"), "status": "failed",
+                            "usage": getattr(generator, "last_usage", None) or
+                                {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None},
+                            "candidate_count_returned": None})
+                    raise
+                budget = kwargs.get("max_candidates", 3)
+                if not isinstance(proposals, list) or len(proposals) > budget:
+                    raise ValueError("Wrapped generation backend exceeded its requested candidate budget")
+                if not isinstance(getattr(generator, "attempts", None), list):
+                    config = self.generation_configuration(budget)
+                    self.request_attempts.append({"provider": config.get("provider"),
+                        "model": config.get("configured_model_identifier"), "status": "received",
+                        "usage": getattr(generator, "last_usage", None) or
+                            {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None},
+                        "candidate_count_returned": len(proposals)})
                 retained = session.review_read()[3]["requirements"][rid]["candidates"]
                 new = [p for p in proposals if stable_candidate_id(rid, p["text"]) not in retained]
                 if new:
@@ -960,7 +1015,8 @@ class DemoSession:
             grounding_context=context, workflow_context=VerifiedWorkflowContext(self.current, self.source))
         result.update(input_sha256=manifest["artifact_sha256"], source_sha256=manifest["sha256"],
                       workflow_sha256=manifest["workflow_sha256"],
-                      review_basis_sha256=_hash(json.dumps(draft, sort_keys=True).encode()))
+                      review_basis_sha256=_hash(json.dumps(draft, sort_keys=True).encode()),
+                      review_basis_anchor=self._review_anchor())
         # Proposals were retained before validation; do not append a duplicate
         # review event after ranking or change the human-evidence anchor again.
         _write(self.workspace / "sidecars" / ("review-generation-" + uuid.uuid4().hex + ".json"), result)

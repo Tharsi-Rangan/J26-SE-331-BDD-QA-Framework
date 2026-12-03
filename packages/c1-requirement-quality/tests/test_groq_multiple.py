@@ -4,8 +4,8 @@ import json
 
 import pytest
 
-from test_groq_generator import transport, MODEL, KEY, no_live_network
-from c1_requirement_quality.groq_generator import GroqGeneratorBackend, GroqGenerationError
+from test_groq_generator import transport, MODEL, KEY, no_live_network, envelope
+from c1_requirement_quality.groq_generator import GroqGeneratorBackend, GroqGenerationError, prompt_provenance
 
 
 def body(texts):
@@ -35,6 +35,36 @@ def test_bad_counts_duplicates_and_fabricated_values_fail(transport, texts):
 def test_explicit_model_abstention_is_not_padded(transport):
     transport["body"] = body([])
     assert GroqGeneratorBackend(KEY, MODEL).generate_multiple("The system shall record events.", [], [], []) == []
+
+
+@pytest.mark.parametrize("budget", [1, 2, 3])
+def test_generate_dispatches_and_records_exact_budget_prompt_and_usage(transport, budget):
+    backend = GroqGeneratorBackend(KEY, MODEL)
+    if budget == 1:
+        transport["body"] = envelope(measurable_rewrite="The system shall record events.")
+        transport["body"]["usage"] = {"prompt_tokens": 31, "completion_tokens": 17, "total_tokens": 48}
+    else:
+        options = ["The system shall record audit events.", "The system shall store audit records.",
+                   "The system shall preserve audit entries."]
+        transport["body"] = body(options[:budget])
+        transport["body"]["usage"] = {"prompt_tokens": 31, "completion_tokens": 17, "total_tokens": 48}
+    proposals = backend.generate("The system shall record events.", [], [], [], max_candidates=budget)
+    assert len(proposals) == budget
+    request, timeout = transport["calls"][-1]
+    sent = json.loads(request.data)
+    assert sent["messages"][0]["content"] == prompt_provenance(budget)["system_prompt"]
+    assert prompt_provenance(budget)["prompt_sha256"]
+    assert sent["max_tokens"] == 512 and sent["temperature"] == 0
+    assert timeout == 30
+    assert backend.generation_configuration(budget)["max_candidates"] == budget
+    assert backend.last_usage == {"prompt_tokens": 31, "completion_tokens": 17, "total_tokens": 48}
+
+
+def test_requested_multi_budget_is_enforced(transport):
+    transport["body"] = body(["The system shall record one event.", "The system shall record two events.",
+                               "The system shall record three events."])
+    with pytest.raises(GroqGenerationError, match="invalid, duplicate"):
+        GroqGeneratorBackend(KEY, MODEL).generate("The system shall record events.", [], [], [], max_candidates=2)
 
 
 @pytest.mark.parametrize("available", [True, False])

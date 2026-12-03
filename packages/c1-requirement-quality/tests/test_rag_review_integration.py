@@ -10,6 +10,8 @@ from test_groq_generator import transport, MODEL, KEY
 from c1_requirement_quality.demo_workflow import DemoSession
 from c1_requirement_quality.refined_export import export_refined_srs
 from c1_requirement_quality.contract import validate_contract_artifact
+from c1_requirement_quality.refinement import stable_candidate_id
+from c1_requirement_quality.n1_evaluation import evaluate_n1
 
 
 @pytest.mark.parametrize("review", [("The system shall wait for [timeout].",
@@ -79,6 +81,54 @@ def test_mandatory_rag_consistency_is_explicit_bound_and_replayed(review):
             decision="not_applicable", evidence_refs=[], scope="synthetic", conditions="none",
             rationale="synthetic", reviewer="synthetic-reviewer", confirmed=True, coverage="complete")
     assert len(DemoSession(session.workspace, analyser_factory=factory).events) == before
+
+
+def test_authenticated_rag_generation_sidecar_binds_to_n1_evaluator(review):
+    session, rid, _, _, factory = review
+
+    class DeterministicProposal:
+        def generate(self, requirement_text, defects, evidence_chunks, clarification_answers, *, max_candidates=3):
+            assert evidence_chunks
+            return [{"text": "The system must retain logs.", "strategy": "synthetic-rag-rehearsal"}]
+
+    sidecar = session.generate_review_candidates([rid], backend=DeterministicProposal())
+    sidecar_path = max((session.workspace / "sidecars").glob("review-generation-*.json"),
+                       key=lambda path: path.stat().st_mtime_ns)
+    data, source_text, manifest, _ = session.read()
+    source_bytes = session.source.read_bytes()
+    result = evaluate_n1([], [], sidecar, manifest, source_text,
+        dataset_id="synthetic-rag-rehearsal", dataset_version="fixture-v1", split="synthetic-test",
+        source_bytes=source_bytes, sidecar_path=sidecar_path,
+        rag_session_workspace=session.workspace, analyser_factory=factory)
+    assert result["research_metrics_status"] == "Not Evaluated"
+    assert result["source_document_id"] == manifest["document_id"]
+    assert sidecar["generator"]["grounding_mode_used"] == "rag"
+
+    stale_basis = copy.deepcopy(sidecar)
+    stale_basis["review_basis_anchor"] = {"sequence": -1, "sha256": "0" * 64}
+    sidecar_path.write_text(json.dumps(stale_basis, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="current journal-backed review snapshot"):
+        evaluate_n1([], [], stale_basis, manifest, source_text,
+            dataset_id="synthetic-rag-rehearsal", dataset_version="fixture-v1", split="synthetic-test",
+            source_bytes=source_bytes, sidecar_path=sidecar_path,
+            rag_session_workspace=session.workspace, analyser_factory=factory)
+    sidecar_path.write_text(json.dumps(sidecar, indent=2), encoding="utf-8")
+
+    tampered = copy.deepcopy(sidecar)
+    candidate = next(c for req in tampered["requirements"] for key in
+                     ("ranked_candidates", "diagnostic_suggestions", "rejected_candidates") for c in req[key])
+    candidate["grounding"] = {"validation_receipt_sha256": "0" * 64}
+    with pytest.raises(ValueError, match="persisted bytes"):
+        evaluate_n1([], [], tampered, manifest, source_text,
+            dataset_id="synthetic-rag-rehearsal", dataset_version="fixture-v1", split="synthetic-test",
+            source_bytes=source_bytes, sidecar_path=sidecar_path,
+            rag_session_workspace=session.workspace, analyser_factory=factory)
+    sidecar_path.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="receipt does not match"):
+        evaluate_n1([], [], tampered, manifest, source_text,
+            dataset_id="synthetic-rag-rehearsal", dataset_version="fixture-v1", split="synthetic-test",
+            source_bytes=source_bytes, sidecar_path=sidecar_path,
+            rag_session_workspace=session.workspace, analyser_factory=factory)
 
 
 @pytest.mark.parametrize("reject_peer", [False, True])
@@ -172,8 +222,37 @@ def test_two_cloud_proposals_independently_validate_and_preserve_history(review,
     result = session.generate_review_candidates([rid], backend=backend)
     row = result["requirements"][0]
     assert len(transport["calls"]) == 1
+    from c1_requirement_quality.groq_generator import prompt_provenance
+    generation = result["generator"]
+    assert generation["backend"] == "GroqGeneratorBackend"
+    assert generation["generation_configuration"]["configured_model_identifier"] == MODEL
+    assert generation["generation_configuration"]["workflow_adapter"] == "DemoSession.RegisteredBackend"
+    assert generation["prompt_provenance"] == prompt_provenance(3)
+    assert row["generation"]["requested_candidate_count"] == 3
+    assert row["generation"]["actual_candidate_count_returned"] == 2
+    assert row["generation"]["provider_attempts"][0]["provider"] == "groq"
+    assert row["generation"]["provider_attempts"][0]["candidate_count_returned"] == 2
+    assert row["generation"]["provider_attempts"][0]["usage"] == {
+        "prompt_tokens": None, "completion_tokens": None, "total_tokens": None}
     assert [c["text"] for c in row["ranked_candidates"]] == texts[:1]
     assert [c["text"] for c in row["rejected_candidates"]] == texts[1:]
+    candidate_ids = [stable_candidate_id(rid, text) for text in texts]
+    registered = session.candidate_grounding_context().receipts
+    assert set(candidate_ids) <= set(registered)
+    for candidate_id, text in zip(candidate_ids, texts):
+        status = session.candidate_validation_status(rid, candidate_id)
+        assert status["state"] == "COMPLETED"
+        receipt_path, receipt_digest = registered[candidate_id]
+        from c1_requirement_quality.rag.candidate_validation import load_candidate_validation
+        receipt = load_candidate_validation(receipt_path, session.current, session.source, rid, text,
+            expected_sha256=receipt_digest, analyser_factory=review[4])
+        assert receipt["binding"]["candidate_id"] == candidate_id
+        assert receipt["binding"]["requirement_id"] == rid
+        assert receipt["candidate_text"] == text
+    assert row["ranked_candidates"][0]["validation"]["checks"]["grounding"] == "pass"
+    assert row["rejected_candidates"][0]["rejected_reason"] in {"unsupported_facts", "rag_or_meaning_ineligible"}
+    assert not session.approval_intents()
+    assert session.read()[0]["requirements"][0]["human_decision"] == "pending"
     before = {p: p.read_bytes() for p in (session.workspace / "sidecars").glob("review-generation-*.json")}
     session.generate_review_candidates([rid], backend=backend)
     assert all(p.read_bytes() == raw for p, raw in before.items())

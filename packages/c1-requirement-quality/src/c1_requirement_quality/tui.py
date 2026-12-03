@@ -97,6 +97,25 @@ def recommendation_text(original, result, *, include_checks=True):
         return text
     candidate = result["candidates"][0]
     text.append("Original: " + original + "\nRecommended: " + candidate["text"] + "\n\n")
+    breakdown = candidate.get("score_breakdown")
+    if isinstance(breakdown, dict):
+        labels = {
+            "defects_eliminated": "quality finding types eliminated",
+            "grounding_pass": "grounding gate passed",
+            "consistency_pass": "consistency gate passed",
+            "bdd_readiness_pass": "BDD-readiness gate passed",
+            "tier_improvement": "tier improvement",
+            "length_penalty": "length penalty",
+        }
+        components = "; ".join(f"{labels.get(key, key)}: {breakdown[key]}"
+                                 for key in labels if key in breakdown)
+        text.append(f"C1 ordering aid · rank {candidate.get('rank', 'unranked')} · "
+                    f"heuristic score {candidate.get('score', 'unscored')}\n")
+        if components:
+            text.append(components + "\n")
+        text.append("Eligibility gates are checked separately. The score is an uncalibrated ordering aid; "
+                    "it does not measure correctness or downstream outcomes. Ties use more linked evidence, "
+                    "shorter wording, then stable candidate ID.\n\n")
     if original == candidate["text"]:
         text.append("Original preserved — no rewrite required.\n", style="bold")
     else:
@@ -1679,11 +1698,13 @@ class SessionScreen(BackScreen):
         recipients = [("Groq · " + status["primary_model"], "groq")]
         if ":" in status["fallback_model"]:
             host = status["fallback_model"].rsplit(":", 1)[1]
-            recipients.append(("Hugging Face router via " + host + " (fallback)", "hf:" + host))
+            recipients.append(("Hugging Face router via " + host, "hf:" + host))
         purpose = "questions" if questions else "rewrites"
         def send(values):
             if values is None:
                 return
+            if len(values["recipients"]) != 1:
+                return self.notify("Select exactly one provider for this request; providers are never mixed implicitly.", severity="warning")
             def generate(session):
                 def progress(message):
                     self.app.call_from_thread(self.query_one("#operation-status", Static).update, message)
@@ -1693,7 +1714,14 @@ class SessionScreen(BackScreen):
                     {"scope": "advisory consent audit; not an authority source on resume", "source_sha256": consent.source_sha256,
                      "recipients": sorted(consent.recipients), "purpose": purpose, "reviewer": values["reviewer"],
                      "recorded_at": datetime.now(timezone.utc).isoformat()})
-                backend = self.app.groq_backend or HybridQwenBackend.from_environment(session.read()[2], consent, progress=progress)
+                selected_provider = next(iter(consent.recipients))
+                configured_backend = self.app.groq_backend
+                configured_provider = getattr(configured_backend, "provider", getattr(
+                    getattr(configured_backend, "primary", None), "provider", "groq"))
+                backend = (configured_backend if configured_backend is not None
+                    and configured_provider == selected_provider else
+                    HybridQwenBackend.from_environment(session.read()[2], consent,
+                        progress=progress, provider=selected_provider, allow_fallback=False))
                 backend.verify_availability()
                 if questions:
                     return session.propose_review_clarifications(rid, backend=backend)
@@ -1703,13 +1731,13 @@ class SessionScreen(BackScreen):
             self.perform(generate, self.review_cloud_questions if questions else
                 lambda result: self.app.push_screen(Details("Untrusted model proposals and validation", generation_text(result))), operation_kind="qwen")
         self.app.push_screen(ReviewForm("External processing consent · Qwen", [
-            {"id": "recipients", "label": "Explicitly authorize recipients (Groq is required; fallback is optional)", "multi_options": recipients},
+            {"id": "recipients", "label": "Choose one provider for this request", "multi_options": recipients},
             {"id": "reviewer", "label": "Identity for this external-processing consent"}],
             explanation="Local processing remains available. External assistance uses minimized, locally masked context. "
                 "Privacy detection must initialize successfully; otherwise external processing stays disabled. "
-                "An authorized HF fallback is attempted only for a recoverable provider failure. "
+                "Only the selected provider receives this request; no cross-provider fallback is used. "
                 "This consent supplies no stakeholder facts, selection, approval or publication.\n\n" + self.row()["original_text"],
-            validate=lambda values: None if "groq" in values["recipients"] else "Explicit authorization for the primary Groq recipient is required."), send)
+            validate=lambda values: None if len(values["recipients"]) == 1 else "Choose exactly one explicitly authorized provider."), send)
 
     def cloud_questions(self):
         self.cloud(questions=True)

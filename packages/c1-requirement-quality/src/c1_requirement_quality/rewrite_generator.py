@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -52,6 +53,77 @@ def _get_tier_classification(tier_val: Any) -> str:
     if isinstance(tier_val, dict):
         return str(tier_val.get("tier", tier_val.get("classification", "")))
     return ""
+
+
+def _generation_metadata(backend: Any, max_candidates: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return non-sensitive common settings and the exact static prompt variant."""
+    config_getter = getattr(backend, "generation_configuration", None)
+    if callable(config_getter):
+        configuration = config_getter(max_candidates)
+        if not isinstance(configuration, dict):
+            raise ValueError("Generation backend configuration must be a JSON object")
+        configuration = copy.deepcopy(configuration)
+    else:
+        configuration = {
+            "backend": backend.__class__.__name__,
+            "generation_kind": getattr(backend, "generation_kind", "deterministic"),
+            "provider": getattr(backend, "provider", None),
+            "model_version": next((getattr(backend, key) for key in ("model", "model_name", "model_id")
+                                    if isinstance(getattr(backend, key, None), str)), None),
+            "configured_model_identifier": next((getattr(backend, key) for key in ("model", "model_name", "model_id")
+                                                  if isinstance(getattr(backend, key, None), str)), None),
+            "model_revision": None,
+            "temperature": getattr(backend, "temperature", 0 if getattr(backend, "generation_kind", None) == "api_llm" else None),
+            "timeout_seconds": getattr(backend, "timeout", None),
+            "max_output_tokens": getattr(backend, "max_output_tokens", None),
+            "max_candidates": max_candidates,
+            "prompt_family": getattr(backend, "prompt_family", None),
+            "validation_policy": "current-c1-candidate-validation",
+        }
+    configuration.setdefault("backend", backend.__class__.__name__)
+    configuration.setdefault("generation_kind", getattr(backend, "generation_kind", "deterministic"))
+    configuration["max_candidates"] = max_candidates
+
+    prompt_getter = getattr(backend, "prompt_provenance", None)
+    if callable(prompt_getter):
+        prompt = prompt_getter(max_candidates)
+        if not isinstance(prompt, dict):
+            raise ValueError("Generation prompt provenance must be a JSON object")
+        prompt = copy.deepcopy(prompt)
+    elif getattr(backend, "generation_kind", None) == "api_llm":
+        from c1_requirement_quality.groq_generator import prompt_provenance
+        prompt = prompt_provenance(max_candidates)
+    else:
+        template = getattr(backend, "generation_prompt_template", None)
+        user_template = getattr(backend, "generation_user_template", None)
+        prompt_spec = {"prompt_family": configuration.get("prompt_family"),
+                       "prompt_version": "custom" if isinstance(template, str) else None,
+                       "generation_method": "single_proposal" if max_candidates == 1 else "multi_proposal",
+                       "requested_candidate_count": max_candidates,
+                       "system_prompt": template if isinstance(template, str) else None,
+                       "user_payload_template": user_template}
+        raw = json.dumps(prompt_spec, sort_keys=True, ensure_ascii=False,
+                         separators=(",", ":")).encode("utf-8")
+        prompt = {**prompt_spec, "prompt_sha256": hashlib.sha256(raw).hexdigest() if template else None}
+    return configuration, prompt
+
+
+def _provider_attempts(backend: Any, before: int, *, status: str,
+                       candidate_count: int | None) -> list[dict[str, Any]]:
+    attempts = getattr(backend, "attempts", None)
+    if isinstance(attempts, list) and len(attempts) >= before:
+        return copy.deepcopy(attempts[before:])
+    if getattr(backend, "generation_kind", None) != "api_llm":
+        return []
+    usage = getattr(backend, "last_usage", None)
+    if not isinstance(usage, dict):
+        usage = {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None}
+    return [{"provider": getattr(backend, "provider", None),
+             "model": next((getattr(backend, key) for key in ("model", "model_name", "model_id")
+                             if isinstance(getattr(backend, key, None), str)), None),
+             "status": status, "usage": {key: usage.get(key) for key in
+                                           ("prompt_tokens", "completion_tokens", "total_tokens")},
+             "candidate_count_returned": candidate_count}]
 
 
 class GeneratorBackend(Protocol):
@@ -510,9 +582,13 @@ def generate_candidate_suggestions(
     requirement_ids: list[str] | None = None,
     grounding_context=None,
     workflow_context=None,
+    max_candidates: int = 3,
+    experimental_ungrounded: bool = False,
 ) -> dict[str, Any]:
     """Generate requirement rewrite candidate suggestions into a sidecar artifact."""
     from c1_requirement_quality.source_integrity import resolve_workflow_policy
+    if type(max_candidates) is not int or not 1 <= max_candidates <= 3:
+        raise ValueError("max_candidates must be an integer from 1 through 3")
     rag, _, _, _ = resolve_workflow_policy(workflow_context or grounding_context, artifact=artifact, source_text=srs_text)
     if rag and grounding_context is None:
         raise ValueError("Authoritative RAG evidence context required; lexical fallback prohibited")
@@ -522,6 +598,20 @@ def generate_candidate_suggestions(
         grounding_context.check_parent(artifact)
     if backend is None:
         backend = DeterministicSubstitutionBackend()
+    source_backend = backend
+
+    generation_failures: list[dict[str, str]] = []
+    generation_started = __import__("time").perf_counter()
+    if experimental_ungrounded:
+        class UngroundedProposalBackend:
+            """Remove retrieval context from proposal generation; retain normal C1 validation downstream."""
+            generation_kind = getattr(source_backend, "generation_kind", "deterministic")
+            def generate(self, requirement_text, defects, evidence_chunks, clarification_answers, *, max_candidates=3):
+                # Let the common attempt handler record provider failure as
+                # ``failed`` rather than misclassifying it as a valid empty result.
+                return source_backend.generate(requirement_text, defects, [], [],
+                                               max_candidates=max_candidates)
+        backend = UngroundedProposalBackend()
 
     answers_input = clarification_answers or []
     all_requirements = artifact.get("requirements", [])
@@ -543,6 +633,7 @@ def generate_candidate_suggestions(
     total_candidates_count = 0
     ranked_candidates_total = 0
     diagnostic_suggestions_total = 0
+    total_actual_proposals_returned = 0
     fabricated_candidates_count = 0
     srs_grounding_failure_count = 0
     human_clarification_count = 0
@@ -598,6 +689,11 @@ def generate_candidate_suggestions(
                 "ranked_candidates": [],
                 "diagnostic_suggestions": [],
                 "rejected_candidates": [],
+                "generation": {"status": "no_candidate", "failure_code": "requirement_blocked",
+                    "requested_candidate_count": max_candidates,
+                    "actual_candidate_count_returned": 0, "provider_attempts": [],
+                    "evidence_context_provided_to_generator": False,
+                    "human_clarification_context_provided_to_generator": False},
                 "zero_candidates_reason": details["blocker_explanation"],
                 "blocker_explanation": details["blocker_explanation"],
                 "recommended_action": details["recommended_action"],
@@ -631,13 +727,37 @@ def generate_candidate_suggestions(
             evidence_chunks = ([{"chunk_id": f"SRS-{req_id}", "text": orig_text,
                                  "source": "lexical", "grounding_mode": "lexical"}]
                                if orig_text in srs_text else [])
-        proposals = backend.generate(
-            orig_text,
-            orig_defects,
-            evidence_chunks,
-            req_answers,
-            max_candidates=3,
-        )
+        attempt_log = getattr(source_backend, "attempts", None)
+        attempts_before = len(attempt_log) if isinstance(attempt_log, list) else 0
+        generation_failure_type = None
+        try:
+            proposals = backend.generate(
+                orig_text,
+                orig_defects,
+                evidence_chunks,
+                req_answers,
+                max_candidates=max_candidates,
+            )
+            if (not isinstance(proposals, list) or len(proposals) > max_candidates
+                    or any(not isinstance(proposal, dict)
+                           or not isinstance(proposal.get("text"), str)
+                           or not isinstance(proposal.get("source_evidence", {}), dict)
+                           for proposal in proposals)):
+                raise ValueError("Generation backend returned invalid proposals or exceeded its requested budget")
+            actual_proposal_count = len(proposals)
+            generation_status = "generated" if proposals else "no_candidate"
+        except Exception as exc:
+            generation_failure_type = type(exc).__name__
+            generation_failures.append({"requirement_id": req_id,
+                "requirement_text_sha256": hashlib.sha256(orig_text.encode("utf-8")).hexdigest(),
+                "failure_type": generation_failure_type,
+                "failure": "Generation failed; exception details omitted to avoid recording payloads or credentials."})
+            proposals = []
+            actual_proposal_count = None
+            generation_status = "failed"
+        total_actual_proposals_returned += actual_proposal_count or 0
+        request_attempts = _provider_attempts(source_backend, attempts_before,
+            status=generation_status, candidate_count=actual_proposal_count)
 
         viable_candidates: list[dict[str, Any]] = []
         diagnostic_suggestions: list[dict[str, Any]] = []
@@ -662,15 +782,17 @@ def generate_candidate_suggestions(
             else:
                 is_fabricated = False
 
+            cand_id = stable_candidate_id(req_id, cand_text)
+
             if cand_norm == orig_norm:
                 rejected_candidates.append({
+                    "candidate_id": cand_id,
                     "text": cand_text,
                     "rejected_reason": "no_change",
                     "source_evidence": source_ev,
                 })
                 continue
 
-            cand_id = stable_candidate_id(req_id, cand_text)
             if cand_id in (workflow_rejected_ids or set()):
                 rejected_candidates.append({"candidate_id": cand_id, "text": cand_text,
                                             "rejected_reason": "persisted_human_rejection",
@@ -696,6 +818,10 @@ def generate_candidate_suggestions(
                     "text": cand_text,
                     "rejected_reason": "quality_regression",
                     "new_defects": list(new_types),
+                    "evaluation": evaluation,
+                    "consistency": {"status": "not_evaluated", "reason": "mandatory_quality_gate_failed"},
+                    "bdd_readiness": {"status": "not_evaluated", "reason": "mandatory_quality_gate_failed"},
+                    "eligible": False,
                     "source_evidence": source_ev,
                 })
                 continue
@@ -797,6 +923,13 @@ def generate_candidate_suggestions(
             "ranked_candidates": ranked,
             "diagnostic_suggestions": diagnostic_suggestions,
             "rejected_candidates": rejected_candidates,
+            "generation": {"status": generation_status,
+                "failure_code": generation_failure_type,
+                "requested_candidate_count": max_candidates,
+                "actual_candidate_count_returned": actual_proposal_count,
+                "provider_attempts": request_attempts,
+                "evidence_context_provided_to_generator": bool(evidence_chunks) and not experimental_ungrounded,
+                "human_clarification_context_provided_to_generator": bool(req_answers) and not experimental_ungrounded},
             "zero_candidates_reason": zero_reason,
         })
 
@@ -816,26 +949,45 @@ def generate_candidate_suggestions(
         else 0.0
     )
 
+    generation_configuration, prompt_configuration = _generation_metadata(source_backend, max_candidates)
+
     sidecar = {
-        "contract": "c1.candidate-suggestions",
+        "contract": "c1.experimental-ungrounded-proposals" if experimental_ungrounded else "c1.candidate-suggestions",
         "schema_version": "1.0.0",
         "run_id": run_id,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "source_document": source_document,
         "generator": {
-            "backend": backend.__class__.__name__,
+            "backend": generation_configuration.get("backend", source_backend.__class__.__name__),
             "baseline_type": ("API LLM proposal generator"
-                              if getattr(backend, "generation_kind", None) == "api_llm"
+                              if getattr(source_backend, "generation_kind", None) == "api_llm"
                               else "rule-based baseline generator"),
             "grounding_mode_requested": grounding_mode,
             "grounding_mode_used": "rag" if grounding_context is not None else "lexical",
             "grounding_mode_errors": [],
+            "max_candidates_requested": max_candidates,
+            "requested_candidate_count": max_candidates,
+            "generation_configuration": generation_configuration,
+            "prompt_provenance": prompt_configuration,
+            "generation_context": {
+                "condition": "ungrounded_proposal_only_v1" if experimental_ungrounded else
+                    ("rag_grounded" if grounding_context is not None else "lexical_grounded"),
+                "evidence_context_provided_to_generator": any(
+                    item.get("generation", {}).get("evidence_context_provided_to_generator", False)
+                    for item in output_requirements),
+                "human_clarification_context_provided_to_generator": any(
+                    item.get("generation", {}).get("human_clarification_context_provided_to_generator", False)
+                    for item in output_requirements),
+            },
+            "runtime_seconds": round(__import__("time").perf_counter() - generation_started, 6),
+            "failures": generation_failures,
         },
         "metrics": {
             "total_requirements": len(all_requirements),
             "eligible_requirements": eligible_count,
             "blocked_requirements": blocked_count,
             "total_candidates_generated": total_candidates_count,
+            "total_actual_candidates_returned": total_actual_proposals_returned,
             "ranked_candidates_count": ranked_candidates_total,
             "diagnostic_suggestions_count": diagnostic_suggestions_total,
             "fabrication_rate": fabrication_rate,
@@ -844,6 +996,21 @@ def generate_candidate_suggestions(
         },
         "requirements": output_requirements,
     }
+    if experimental_ungrounded:
+        # These are isolated experiment proposals. They are not workflow candidates,
+        # approval intents, or publication inputs. Normal validators still ran above.
+        sidecar["experimental"] = {
+            "arm": "ungrounded-proposal-only-v1", "evidence_context_provided_to_generator": False,
+            "human_clarification_context_provided_to_generator": False,
+            "post_generation_c1_validation": "normal source grounding, meaning, quality, consistency and BDD checks",
+            "publication_allowed": False, "approval_allowed": False,
+            "runtime_seconds": round(__import__("time").perf_counter() - generation_started, 6),
+            "failures": generation_failures,
+            "generation_configuration": copy.deepcopy(generation_configuration),
+            "prompt_provenance": copy.deepcopy(prompt_configuration),
+            "request_attempts": [attempt for req in output_requirements
+                                 for attempt in req.get("generation", {}).get("provider_attempts", [])],
+        }
 
     return sidecar
 
@@ -857,10 +1024,14 @@ def generate_candidates_run(
     grounding_mode: str = "lexical",
     backend: GeneratorBackend | None = None,
     requirement_ids: list[str] | None = None,
+    max_candidates: int = 3,
+    experimental_ungrounded: bool = False,
 ) -> None:
     """CLI handler for c1 generate-candidates subcommand."""
     if grounding_mode != "lexical":
         raise ValueError("Candidate validation supports only lexical grounding; RAG is available for run and advisory verification")
+    if type(max_candidates) is not int or not 1 <= max_candidates <= 3:
+        raise ValueError("max_candidates must be an integer from 1 through 3")
     if out_path.exists():
         raise FileExistsError(f"Candidate output already exists: {out_path}")
     for path, label in ((input_path, "validated requirements"), (srs_path, "SRS")):
@@ -918,6 +1089,8 @@ def generate_candidates_run(
         workflow_records=workflow_state["requirements"] if clarification_answers_path is None else None,
         consistency_context=context_from_state(workflow_state) if clarification_answers_path is None else None,
         workflow_context=VerifiedWorkflowContext(input_path, srs_path),
+        max_candidates=max_candidates,
+        experimental_ungrounded=experimental_ungrounded,
     )
 
     import hashlib

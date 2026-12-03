@@ -5,6 +5,7 @@ import json
 import pytest
 
 from c1_requirement_quality.consistency_analyser import analyse_consistency, consistency_for_requirement
+from c1_requirement_quality import pair_applicability
 from c1_requirement_quality.pair_applicability import build_review, load_review, write_review
 from c1_requirement_quality.tier_classifier import classify_tier
 from c1_requirement_quality.bdd_readiness import evaluate_bdd_readiness
@@ -32,6 +33,9 @@ def test_unknown_by_default_and_immutable_exhaustive_outcomes():
     assert review["pairs"][0]["applicability"] == "unknown"
     assert review["pairs"][0]["review_event"] is None
     assert review["events"] == [] and review["decision_effect"] == "none"
+    assert review["analysis_policy"] == "deterministic-consistency-policy-definitions-v3"
+    assert review["pairs"][0]["original_outcome"]["applicability"]["status"] in {
+        "potentially_related", "insufficient_evidence"}
     assert data == original
 
 
@@ -89,6 +93,18 @@ def test_text_or_context_change_invalidates_but_retains_history(change):
     assert second["pairs"][0]["applicability"] == "unknown"
     assert second["pairs"][0]["review_event"] is None
     assert second["pairs"][0]["invalidation"]
+    assert second["events"] == first["events"]
+
+
+def test_consistency_policy_change_invalidates_prior_applicability_decision(monkeypatch):
+    first = build_review(artifact(), "DOC", decisions=[decision("not_applicable")])
+    monkeypatch.setattr(pair_applicability, "ANALYSIS_POLICY", "older-test-policy")
+
+    second = build_review(artifact(), "DOC", previous=first)
+
+    assert second["pairs"][0]["applicability"] == "unknown"
+    assert second["pairs"][0]["review_event"] is None
+    assert "consistency policy changed" in second["pairs"][0]["invalidation"]
     assert second["events"] == first["events"]
 
 

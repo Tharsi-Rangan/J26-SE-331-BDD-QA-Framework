@@ -111,8 +111,10 @@ def build_parser() -> argparse.ArgumentParser:
     gen_parser.add_argument("--in", dest="input_path", required=True, help="validated_requirements.json")
     gen_parser.add_argument("--srs", required=True, help="source SRS file")
     gen_parser.add_argument("--out", required=True, help="path for candidate_suggestions.json output sidecar")
-    gen_parser.add_argument("--backend", choices=("deterministic", "groq", "qwen"), default="deterministic",
-                            help="groq explicitly sends requirement/evidence context to the configured cloud model")
+    gen_parser.add_argument("--max-candidates", type=int, choices=(1, 2, 3), default=3,
+                            help="maximum candidate proposals per eligible requirement (1–3)")
+    gen_parser.add_argument("--backend", choices=("deterministic", "groq", "huggingface", "qwen"), default="deterministic",
+                            help="select one explicit local or hosted generation provider")
     gen_parser.add_argument("--consent-to", action="append", default=[], help="explicit recipient consent: groq or hf:<pinned-host>")
     gen_parser.add_argument(
         "--clarification-answers",
@@ -125,6 +127,17 @@ def build_parser() -> argparse.ArgumentParser:
         default="lexical",
         help="candidate validation supports lexical only; use run for RAG analysis",
     )
+    ungrounded_parser = sub.add_parser(
+        "experimental-ungrounded-proposals",
+        help="evaluation-only ungrounded rewrite proposals; output cannot be approved or published",
+    )
+    ungrounded_parser.add_argument("--in", dest="input_path", required=True)
+    ungrounded_parser.add_argument("--srs", required=True)
+    ungrounded_parser.add_argument("--out", required=True)
+    ungrounded_parser.add_argument("--max-candidates", type=int, choices=(1, 2, 3), default=3)
+    ungrounded_parser.add_argument("--backend", choices=("deterministic", "groq", "huggingface", "qwen"), default="deterministic")
+    ungrounded_parser.add_argument("--consent-to", action="append", default=[])
+    ungrounded_parser.add_argument("--clarification-answers")
     proposal_parser = sub.add_parser("propose-clarifications", help="opt-in Groq clarification sidecar; explicit human handoff")
     proposal_parser.add_argument("--in", dest="input_path", required=True)
     proposal_parser.add_argument("--srs", required=True)
@@ -706,8 +719,16 @@ def main(argv: list[str] | None = None) -> int:
                     try:
                         client.verify_availability()
                         status["checks"][name] = "configured model available (metadata check only)"
-                    except Exception:
-                        status["checks"][name] = "unavailable or configuration rejected; no SRS sent"
+                    except Exception as error:
+                        status["checks"][name] = {
+                            "result": "unavailable or configuration rejected; no SRS sent",
+                            "phase": getattr(error, "phase", "configuration"),
+                            "category": getattr(error, "category", "configuration_failure"),
+                            "http_status": getattr(error, "http_status", None),
+                            "provider_error_code": getattr(error, "provider_error_code", None),
+                            "diagnostic_code": getattr(error, "diagnostic_code", None),
+                            "retryable": getattr(error, "retryable", False),
+                        }
             print(json.dumps(status, indent=2))
             return 0
         if args.command == "tui":
@@ -787,23 +808,28 @@ def main(argv: list[str] | None = None) -> int:
                 Path(args.input_path), Path(args.srs), Path(args.actions), Path(args.out)
             )
             return 0
-        if args.command == "generate-candidates":
+        if args.command in {"generate-candidates", "experimental-ungrounded-proposals"}:
             from c1_requirement_quality.rewrite_generator import generate_candidates_run
 
             backend = None
-            if args.backend in {"groq", "qwen"}:
+            if args.backend in {"groq", "huggingface", "qwen"}:
                 from c1_requirement_quality.qwen_provider import HybridQwenBackend, ExternalConsent
                 _, manifest = verify_source(Path(args.input_path), Path(args.srs))
+                provider = "groq" if args.backend in {"groq", "qwen"} else next(
+                    (value for value in args.consent_to if value.startswith("hf:")), "hf:nscale")
                 backend = HybridQwenBackend.from_environment(manifest, ExternalConsent(
-                    manifest["sha256"], frozenset(args.consent_to), bool(args.consent_to), "rewrites"))
+                    manifest["sha256"], frozenset(args.consent_to), bool(args.consent_to), "rewrites"),
+                    provider=provider, allow_fallback=args.backend != "huggingface")
 
             generate_candidates_run(
                 Path(args.input_path),
                 Path(args.srs),
                 Path(args.out),
                 clarification_answers_path=Path(args.clarification_answers) if args.clarification_answers else None,
-                grounding_mode=args.grounding_mode,
+                grounding_mode=getattr(args, "grounding_mode", "lexical"),
                 backend=backend,
+                max_candidates=args.max_candidates,
+                experimental_ungrounded=args.command == "experimental-ungrounded-proposals",
             )
             return 0
         run(

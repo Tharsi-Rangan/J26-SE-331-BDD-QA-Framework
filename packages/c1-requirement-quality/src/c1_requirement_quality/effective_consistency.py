@@ -4,7 +4,7 @@ from __future__ import annotations
 import copy
 from typing import Any
 
-from c1_requirement_quality.consistency_analyser import analyse_consistency, consistency_for_requirement
+from c1_requirement_quality.analysis.consistency_analyser import analyse_consistency, consistency_for_requirement
 from c1_requirement_quality.consistency_review import pair_views, make_review, digest
 
 POLICY = "human-consistency-gates-v2"

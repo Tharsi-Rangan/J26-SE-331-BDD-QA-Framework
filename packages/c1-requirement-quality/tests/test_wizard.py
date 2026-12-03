@@ -2221,14 +2221,16 @@ def test_stage4h5b_rewrite_menu_optional_and_cancellation(app, tmp_path):
     ui.groq_backend = mock_backend
 
     # In "No registered candidates":
-    # 4: Suggest rewrite candidates using Groq
-    # 2: Cancel (Back)
+    # 4: Suggest rewrite candidates; select the final provider-menu item (Cancel)
+    from c1_requirement_quality.qwen_provider import configuration_status
+    provider_count = 2 if ":" in configuration_status()["fallback_model"] else 1
+    cancel_choice = str(provider_count + 1)
     # 3: Back
-    ui.ask = scripted(["4", "2", "3"])
+    ui.ask = scripted(["4", cancel_choice, "3"])
     ui.candidates(session, rid)
 
     assert len(mock_backend.generate_calls) == 0
-    assert any("Optional Cloud Candidate Rewrite Suggestions (Groq / Qwen)" in m for m in messages)
+    assert any("Optional Cloud Candidate Rewrite Suggestions (Groq / Hugging Face)" in m for m in messages)
     assert any("Rewrite suggestion request cancelled. No data transmitted." in m for m in messages)
 
 
@@ -2294,6 +2296,7 @@ def test_stage4h5b_unsupported_rewrite_excluded_by_grounding(app, tmp_path):
 
 def test_stage4h5b_api_failure_and_missing_config_recovery(app, tmp_path):
     """14, 15: API failures and missing configuration do not crash the wizard or leak secrets."""
+    import json
     from c1_requirement_quality.groq_generator import GroqGenerationError
 
     ui, messages = app
@@ -2315,7 +2318,7 @@ def test_stage4h5b_api_failure_and_missing_config_recovery(app, tmp_path):
 
     # 2. Candidate rewrite failure: use eligible requirement
     source2 = tmp_path / "srs2.md"
-    source2.write_text("# Requirements\n1. The system shall wait.\n")
+    source2.write_text("# Requirements\n1. The system may wait for 2 seconds.\n\n# Reference\nThe system shall wait for 2 seconds.\n")
     session2 = ui.create(source2)
     rid2 = session2.read()[0]["requirements"][0]["requirement_id"]
 
@@ -2323,5 +2326,11 @@ def test_stage4h5b_api_failure_and_missing_config_recovery(app, tmp_path):
     ui.ask = scripted(["4", "1"])
     ui.candidates(session2, rid2)
 
-    assert any("Groq candidate generation failed: Groq HTTP 429" in m for m in messages)
+    assert error_backend.generate_calls, "The selected candidate path was blocked before any provider call."
+    reports = list((session2.workspace / "sidecars").glob("wizard-groq-*.json"))
+    assert reports
+    report = json.loads(reports[-1].read_text(encoding="utf-8"))
+    assert report["requirements"][0]["generation"]["status"] == "failed"
+    assert report["requirements"][0]["generation"]["failure_code"] == "GroqGenerationError"
+    assert not any(SECRET_KEY in message for message in messages)
     assert not any(SECRET_KEY in m for m in messages)

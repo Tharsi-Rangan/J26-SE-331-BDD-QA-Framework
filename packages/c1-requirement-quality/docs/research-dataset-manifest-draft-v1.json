@@ -1,0 +1,96 @@
+{
+  "manifest_version": "1.0-draft",
+  "status": "DRAFT - REQUIRES HUMAN APPROVAL",
+  "prepared_date": "2026-11-23",
+  "repository_scope": "Current checked-out repository only; no network access used",
+  "selection_policy": {
+    "independent_real_data": "Only include sources after provenance, version, license, redistribution/processing terms, and project/document identity are verified.",
+    "synthetic_data": "Keep synthetic fixtures in a separate software-behavior track; never include them in independent real-world effectiveness estimates.",
+    "splits": "Split by source document/project where possible; keep deliberate planted-conflict stress cases separate from naturally occurring pairs.",
+    "annotation": "No predictions, model labels, or pipeline outputs may be prefilled as human ground truth."
+  },
+  "local_inventory": [
+    {
+      "dataset_id": "campuscare-synthetic-test-document",
+      "name": "CampusCare SRS Test Document",
+      "local_path": "test-documents/CampusCare_SRS_Test_Document.docx",
+      "availability": "available locally",
+      "origin": "Fictional controlled test data; repository documentation states it is not externally collected or industry validated.",
+      "sha256": "203c2b8fd18db7e31beda432f3a6f7fb3aa99e8215579c39b5055023b7045805",
+      "requirements_extracted_by_current_C1": 25,
+      "human_labels_available": false,
+      "license_or_redistribution_terms": "Not established by this inventory; do not redistribute pending owner confirmation.",
+      "research_use": "Synthetic software smoke tests and diagnostic examples only; excluded from independent N1/N2/N3 effectiveness results.",
+      "proposed_subset": "Retain as a fixed synthetic regression fixture; not part of the real-data subset."
+    },
+    {
+      "dataset_id": "pure-srs-corpus",
+      "name": "PURE requirements corpus (proposed lead)",
+      "original_source": "Not verified in this no-network repository audit; exact upstream publication/repository URL must be supplied or verified before acquisition.",
+      "availability": "not found in repository inventory",
+      "origin": "Not verified here",
+      "requirements_count": null,
+      "available_labels": null,
+      "license_or_redistribution_terms": "unknown; verify before downloading, storing, or redistributing",
+      "n1_relevance": "Potential natural-language requirement quality/refinement source; labels and source-context sufficiency unverified",
+      "n2_relevance": "No C2 scenarios/outcome labels verified",
+      "n3_relevance": "Potential pair material only if source documents/context and pair labels can be established",
+      "proposed_subset": "None selected until source/version/license and document-level split are approved."
+    },
+    {
+      "dataset_id": "promise-augmented-promise",
+      "name": "PROMISE / Augmented PROMISE requirements (proposed lead)",
+      "original_source": "Not verified in this no-network repository audit; exact dataset variants and upstream records must be identified.",
+      "availability": "not found in repository inventory",
+      "origin": "Not verified here",
+      "requirements_count": null,
+      "available_labels": null,
+      "license_or_redistribution_terms": "unknown; verify for each variant before use",
+      "n1_relevance": "Potential requirements defect classification source; label definitions and project context unverified",
+      "n2_relevance": "No candidate-linked C2 outcomes verified",
+      "n3_relevance": "Potential requirement pairs if original project context is preserved; no conflict labels verified",
+      "proposed_subset": "None selected until exact variant, provenance, terms, context, and labels are reviewed."
+    },
+    {
+      "dataset_id": "fr-nfr-requirements-datasets",
+      "name": "FR/NFR requirements datasets (proposed lead family)",
+      "original_source": "Unspecified family; no exact source/version identified in the repository",
+      "availability": "no separately identified real dataset found in repository inventory",
+      "origin": "Unknown for any future candidate dataset",
+      "requirements_count": null,
+      "available_labels": null,
+      "license_or_redistribution_terms": "unknown; verify per dataset",
+      "n1_relevance": "Potential FR/NFR classification or defect-label material, subject to label and context review",
+      "n2_relevance": "Unknown; candidate-linked generated scenarios not established",
+      "n3_relevance": "Unknown; paired project context and contradiction labels not established",
+      "proposed_subset": "Do not pool until each exact dataset has an individual provenance record."
+    },
+    {
+      "dataset_id": "other-repository-data",
+      "name": "Other local real SRS corpora",
+      "original_source": "Repository file inventory and C1 data/docs search",
+      "availability": "none identified in the inspected repository; the only SRS document found was the synthetic CampusCare fixture",
+      "origin": null,
+      "requirements_count": null,
+      "available_labels": null,
+      "license_or_redistribution_terms": null,
+      "research_use": "No real corpus can be selected from current local repository files. This statement is limited to the inspected repository, not the entire workstation."
+    }
+  ],
+  "proposed_evaluation_subset": {
+    "status": "design only; no records selected",
+    "targets_from_AGENTS": {
+      "independently_annotated_real_requirements": "approximately 100-150",
+      "before_after_pairs": "approximately 15-25",
+      "planted_conflict_pairs": "approximately 15-20, separate stress set"
+    },
+    "selection_rules": [
+      "Select across multiple verified projects/documents and preserve project-level holdout.",
+      "Record inclusion/exclusion reasons and source spans for every selected item.",
+      "Balance FR/NFR and observed defect types only after source inspection; do not sample using model predictions as labels.",
+      "Keep natural pairs, confirmed labeled conflicts, uncertain pairs, and deliberately planted stress pairs in separate strata.",
+      "Select before examining system predictions; freeze manifest and annotation version before evaluation."
+    ]
+  },
+  "network_access": "Not used. External provenance, dataset counts, labels, and licensing remain unverified."
+}

@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from c1_requirement_quality.consistency_analyser import analyse_consistency
+from c1_requirement_quality.analysis.consistency_analyser import analyse_consistency, POLICY_VERSION as ANALYSIS_POLICY
 from c1_requirement_quality.source_integrity import verify_source
 from c1_requirement_quality.ingest.models import NIRRequirement
 
@@ -81,13 +81,14 @@ def build_review(artifact: dict[str, Any], document_id: str, *,
     for outcome in analysis["pairs"]:
         ids = sorted(outcome["requirement_ids"])
         pid = _pair_id(ids)
-        binding = _digest({"document_id": document_id, "inputs": {rid: inputs[rid] for rid in ids}})
+        binding = _digest({"document_id": document_id, "analysis_policy": ANALYSIS_POLICY,
+                           "inputs": {rid: inputs[rid] for rid in ids}})
         row = {"pair_id": pid, "requirement_ids": ids, "binding": binding,
                "original_outcome": copy.deepcopy(outcome), "applicability": "unknown",
                "review_event": None, "invalidation": None}
         prior = previous_pairs.get(pid)
         if prior and prior["binding"] != binding:
-            row["invalidation"] = "Requirement text or context changed; a new review is required"
+            row["invalidation"] = "Requirement text, context, or consistency policy changed; a new review is required"
         elif prior and prior.get("review_event") is not None:
             event = events[prior["review_event"] - 1]
             if event["binding"] != binding or event["pair_id"] != pid:
@@ -121,7 +122,8 @@ def build_review(artifact: dict[str, Any], document_id: str, *,
                  "binding": row["binding"], "recorded_at": datetime.now(timezone.utc).isoformat()}
         events.append(event)
         row.update(applicability=event["applicability"], review_event=event["sequence"], invalidation=None)
-    result = {"version": 1, "decision_effect": "none", "comparison_basis": "original_text",
+    result = {"version": 1, "analysis_policy": ANALYSIS_POLICY,
+              "decision_effect": "none", "comparison_basis": "original_text",
               "document_id": document_id, "generated_at": datetime.now(timezone.utc).isoformat(),
               "parent_sha256": previous["snapshot_sha256"] if previous else None,
               "requirement_inputs": inputs, "pairs": pairs, "events": events}
