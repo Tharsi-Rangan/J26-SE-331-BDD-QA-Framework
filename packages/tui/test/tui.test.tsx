@@ -176,7 +176,7 @@ describe('views', () => {
     const run = loadRun(goldenWithPilot());
     const m = Object.fromEntries(metrics(run, []).map((x) => [x.label, x.value]));
     expect(m).toMatchObject({
-      requirements: '1',
+      requirement: '1',
       'scenarios verified': '2/2',
       tests: '7',
       mutation: '92.9%',
@@ -200,7 +200,7 @@ describe('views', () => {
         .items.find((i) => i.title === 'TST-EX-001-02-01')!
         .detail(),
     );
-    expect(testPanel).toContain('bug_detected');
+    expect(testPanel).toContain('BUG DETECTED');
     expect(testPanel).toContain('toThrow(ValidationError)');
     const mutant = flat(mutationView(run).items[0]!.detail());
     expect(mutant).toContain("throw new ValidationError('age out of range')");
@@ -408,5 +408,66 @@ describe('polish', () => {
     const frame = r.lastFrame()!;
     r.unmount();
     expect(frame).toContain('results loaded');
+  });
+});
+
+describe('tab owners', () => {
+  it('a tab can draw itself with its own Ink components (TabView.element)', async () => {
+    const { Text } = await import('ink');
+    const { TabBodyForTest } = await import('../src/app.js');
+    const r = render(
+      <TabBodyForTest
+        view={{ head: [], items: [], element: <Text>my own tab UI</Text> }}
+        selected={0}
+        maxRows={10}
+      />,
+    );
+    await tick();
+    const frame = r.lastFrame()!;
+    r.unmount();
+    expect(frame).toContain('my own tab UI');
+  });
+
+  it('every tab has its own file with its owner written at the top', () => {
+    const owners: Record<string, string> = {
+      run: 'Tharsiga',
+      requirements: 'Jathusan',
+      scenarios: 'Shanchika',
+      tests: 'Tharsiga',
+      mutation: 'Shajana',
+      loop: 'Tharsiga',
+      cost: 'Tharsiga',
+      settings: 'Tharsiga',
+    };
+    for (const [tab, owner] of Object.entries(owners)) {
+      const first = readFileSync(join(__dirname, '..', 'src', 'tabs', `${tab}.ts`), 'utf8').split(
+        '\n',
+      )[0]!;
+      expect(first).toContain(owner);
+    }
+  });
+});
+
+describe('jump keys and the pilot banner', () => {
+  it('G jumps to the last row and g back to the first', async () => {
+    const r = render(<App runDir={GOLDEN_RUN} pollMs={60_000} initialTab="Tests" />);
+    await tick();
+    r.stdin.write('G');
+    await tick();
+    expect(r.lastFrame()).toContain('› TST-EX-001-02-06');
+    r.stdin.write('g');
+    await tick();
+    expect(r.lastFrame()).toContain('› TST-EX-001-01-01');
+    r.unmount();
+  });
+
+  it('the test panel starts with the pilot result', async () => {
+    const run = loadRun(goldenWithPilot());
+    const panel = testsView(run)
+      .items.find((i) => i.title === 'TST-EX-001-02-01')!
+      .detail();
+    const third = panel[2]!.map((g) => g.t).join('');
+    expect(third).toContain('BUG DETECTED');
+    expect(third).toContain('buggy version: assertion_failed · fixed version: passed');
   });
 });
