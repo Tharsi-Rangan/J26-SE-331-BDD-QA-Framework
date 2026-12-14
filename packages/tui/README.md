@@ -1,6 +1,7 @@
 # @j26/tui: the ReqLoop terminal app (skeleton)
 
-Owner: Tharsiga R. This is the screen of the whole pipeline: one terminal window with 8 tabs that show a
+Owner: Tharsiga R. (shared parts); each tab has its own owner, see [Your tab](#your-tab-what-you-may-change).
+This is the screen of the whole pipeline: one terminal window with 8 tabs that show a
 run folder while C1 → C2 → C3 → C4 → loop work on it.
 
 The TUI only **reads** files. It never runs a stage, calls a model or changes a file. So it can be built
@@ -23,8 +24,8 @@ Show a real run folder:
 pnpm tui --run runs/RUN-20261213-0001
 ```
 
-Keys: `1`-`8` or `←`/`→` switch tab · `↑`/`↓` select a row · `Enter` open its "why" panel · `Esc` back ·
-`?` help · `r` reload now · `q` quit. The folder is reloaded every second, so the screen follows a run.
+Keys: `1`-`8` or `←`/`→` switch tab · `↑`/`↓` select a row · `g`/`G` first/last row · `PgUp`/`PgDn` page ·
+`Enter` open its "why" panel · `Esc` back · `?` help · `r` reload now · `q` quit. The folder is reloaded every second, so the screen follows a run.
 
 What the screen shows:
 
@@ -61,6 +62,37 @@ pnpm tui --run C:\J26-SE-331-BDD-QA-Framework\runs\bugsjs-eslint-22
 
 The JSON files are the existing contracts (`packages/contracts/schemas`), so no component has to change
 for its tab to work.
+
+## Your tab: what you may change
+
+This TUI is a **skeleton**: the frame (header, tab bar, keys, reloading, full screen) is shared, and
+each tab's content lives in its own file, owned by one person. Change your own file as much as you like.
+
+| Tab | File | Owner |
+|---|---|---|
+| 1 Run | `src/tabs/run.ts` | Tharsiga |
+| 2 Requirements | `src/tabs/requirements.ts` | Jathusan (C1) |
+| 3 Scenarios | `src/tabs/scenarios.ts` | Shanchika (C2) |
+| 4 Tests | `src/tabs/tests.ts` | Tharsiga (C3) |
+| 5 Mutation | `src/tabs/mutation.ts` | Shajana (C4) |
+| 6 Loop | `src/tabs/loop.ts` | Tharsiga, with Shajana for the C4 routing text |
+| 7 Cost | `src/tabs/cost.ts` | Tharsiga |
+| 8 Settings | `src/tabs/settings.ts` | Tharsiga |
+
+In your tab file you may:
+
+- change every line, colour, row and "why" panel (helpers: `s`, `kv`, `heading`, `bar`, ... in `src/ui.ts`);
+- add new rows or panels from **your own** component's output files;
+- use your own Ink UI elements: return `element: <Box>…</Box>` in your `TabView` and it replaces the
+  standard list (see `TabView` in `src/ui.ts`); keep it within the body's height;
+- add tests for your tab to `test/` (one file per tab is best, e.g. `test/scenarios-tab.test.tsx`).
+
+Please ask Tharsiga first before changing the shared files: `src/app.tsx`, `src/ui.ts`, `src/views.ts`,
+`src/runFolder.ts`, `src/events.ts`, `src/cli.tsx`. If your tab needs a new field read from your JSON file,
+add it in `runFolder.ts` in a small separate PR, or ask.
+
+Check before a PR: `pnpm --filter @j26/tui typecheck` and `pnpm --filter @j26/tui test`, then look at it with
+`pnpm tui --demo`.
 
 ## events.ndjson: what each stage should append
 

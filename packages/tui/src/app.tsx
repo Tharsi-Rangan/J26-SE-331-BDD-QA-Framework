@@ -144,12 +144,25 @@ export function App({ runDir, pollMs = 1000, initialTab = 'Run' }: AppProps) {
     const down = key.downArrow || input === 'j';
     if (detail) {
       const max = Math.max(0, detail.lines.length - (bodyRows - 1));
+      const page = Math.max(1, bodyRows - 2);
       if (up) setScroll((v) => Math.max(0, v - 1));
       if (down) setScroll((v) => Math.min(max, v + 1));
+      if (key.pageUp) setScroll((v) => Math.max(0, v - page));
+      if (key.pageDown) setScroll((v) => Math.min(max, v + page));
+      if (input === 'g') setScroll(0);
+      if (input === 'G') setScroll(max);
       return;
     }
-    if (up) setCursor((c) => ({ ...c, [tab]: Math.max(0, sel - 1) }));
-    if (down) setCursor((c) => ({ ...c, [tab]: Math.min(current.items.length - 1, sel + 1) }));
+    const last = Math.max(0, current.items.length - 1);
+    const page = Math.max(1, bodyRows - 4);
+    const move = (to: number) =>
+      setCursor((c) => ({ ...c, [tab]: Math.max(0, Math.min(last, to)) }));
+    if (up) move(sel - 1);
+    if (down) move(sel + 1);
+    if (key.pageUp) move(sel - page);
+    if (key.pageDown) move(sel + page);
+    if (input === 'g') move(0);
+    if (input === 'G') move(last);
     if (key.return && current.items[sel]) {
       const item = current.items[sel]!;
       setDetail({ title: item.title, lines: item.detail() });
@@ -215,7 +228,12 @@ function Lines({ lines }: { lines: Line[] }) {
   );
 }
 
-/** Heading lines, then the list window around the selected row, then as much of the tail as fits. */
+export { TabBody as TabBodyForTest };
+
+/**
+ * Heading lines, then the list window around the selected row, then as much of the tail as fits.
+ * A tab that sets `element` draws its own body with Ink components instead.
+ */
 function TabBody({
   view: v,
   selected,
@@ -225,6 +243,12 @@ function TabBody({
   selected: number;
   maxRows: number;
 }) {
+  if (v.element)
+    return (
+      <Box flexDirection="column" height={maxRows} overflow="hidden">
+        {v.element}
+      </Box>
+    );
   const head = v.head.slice(0, maxRows);
   const left = maxRows - head.length;
   let list: Line[] = [];
@@ -316,7 +340,12 @@ function TabBar({ active, snap }: { active: TabName; snap: Snapshot }) {
             ) : (
               <Text>{label}</Text>
             )}
-            {badge ? <Text color={badge.warn ? 'yellow' : 'gray'}>{badge.text}</Text> : null}
+            {badge ? (
+              <Text color={badge.warn ? 'yellow' : 'gray'}>
+                {t === active ? ' ' : ''}
+                {badge.text}
+              </Text>
+            ) : null}
           </Box>
         );
       })}
