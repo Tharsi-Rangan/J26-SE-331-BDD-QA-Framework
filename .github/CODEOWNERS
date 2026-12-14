@@ -5,6 +5,7 @@
 /packages/c3-test-generation/       @Tharsi-Rangan
 /packages/c4-mutation-adequacy/     @Shajana9
 /packages/orchestrator/             @Tharsi-Rangan
+/packages/tui/                      @Tharsi-Rangan
 /packages/contracts/                @Jathusan-Jesuthasan @Shanchika @Tharsi-Rangan @Shajana9
 /fixtures/subjects/                 @Tharsi-Rangan @Shajana9
 /fixtures/golden/**/c1/             @Jathusan-Jesuthasan
