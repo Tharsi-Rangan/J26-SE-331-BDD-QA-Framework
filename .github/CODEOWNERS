@@ -5,6 +5,11 @@
 /packages/c3-test-generation/       @Tharsi-Rangan
 /packages/c4-mutation-adequacy/     @Shajana9
 /packages/orchestrator/             @Tharsi-Rangan
+/packages/tui/                      @Tharsi-Rangan
+# Each tab of the TUI has its own owner (last matching line wins).
+/packages/tui/src/tabs/requirements.ts  @Jathusan-Jesuthasan @Tharsi-Rangan
+/packages/tui/src/tabs/scenarios.ts     @Shanchika @Tharsi-Rangan
+/packages/tui/src/tabs/mutation.ts      @Shajana9 @Tharsi-Rangan
 /packages/contracts/                @Jathusan-Jesuthasan @Shanchika @Tharsi-Rangan @Shajana9
 /fixtures/subjects/                 @Tharsi-Rangan @Shajana9
 /fixtures/golden/**/c1/             @Jathusan-Jesuthasan
