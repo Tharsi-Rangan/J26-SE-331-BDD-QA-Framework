@@ -2,7 +2,8 @@
 
 ## The baselines
 
-The repo had no definition of the 2 baselines. These definitions must be checked against the C4 proposal.
+C4 uses these 2 baselines. Each one removes a part of what C4 adds, so the table shows what that part gives:
+the raw score has no trace and no diagnosis, and ACH-style has the mutants as targets but no requirement, no gap type and no routing.
 
 | Method | What the developer gets |
 |---|---|
