@@ -13,7 +13,13 @@ import { applyTraceSignal, traceTexts } from './signal.js';
 import { preflightProblems, runPreflight } from './preflight.js';
 import { writeSources } from './sources.js';
 import { prepareWorkDir, runStryker } from './stryker.js';
-import { buildSurvivors, testsByStrykerId, unmatchedTestNames, type Survivor } from './trace.js';
+import {
+  buildSurvivors,
+  nearestRequirements,
+  testsByStrykerId,
+  unmatchedTestNames,
+  type Survivor,
+} from './trace.js';
 
 export type { RunOptions } from './args.js';
 export { compareReports, comparisonMarkdown, mutantKey } from './compare.js';
@@ -28,7 +34,7 @@ export { applyTraceSignal, traceTexts } from './signal.js';
 export { preflightProblems, runPreflight, summarizePreflight } from './preflight.js';
 export { writeSources } from './sources.js';
 export { runStryker } from './stryker.js';
-export { buildSurvivors, testsByStrykerId, traceMutant } from './trace.js';
+export { buildSurvivors, nearestRequirements, testsByStrykerId, traceMutant } from './trace.js';
 
 /**
  * `c4 preflight`: load the inputs and run the C3 tests once with Jest on the original code.
@@ -97,11 +103,8 @@ export async function run(options: RunOptions): Promise<AdequacyReport> {
 
   const equivalentIds = new Set(equivalent.map((e) => e.mutant_id));
   const scores = aggregateScores(mutation, tests, inputs.subject.requirement_ids, equivalentIds);
-  const coverageSurvivors = buildSurvivors(
-    mutation,
-    testsByStrykerId(mutation, tests),
-    equivalentIds,
-  );
+  const byStrykerId = testsByStrykerId(mutation, tests);
+  const coverageSurvivors = buildSurvivors(mutation, byStrykerId, equivalentIds);
   const tracedSurvivors =
     embedding && texts
       ? await applyTraceSignal(
@@ -125,10 +128,18 @@ export async function run(options: RunOptions): Promise<AdequacyReport> {
   printScores(scores);
   printSurvivors(survivors);
 
-  const report = buildReport(inputs, strykerVersion, scores, survivors, new Date(), {
-    mode: options.traceSignal,
-    embeddingModel: embedding?.model,
-  });
+  const report = buildReport(
+    inputs,
+    strykerVersion,
+    scores,
+    survivors,
+    new Date(),
+    {
+      mode: options.traceSignal,
+      embeddingModel: embedding?.model,
+    },
+    nearestRequirements(mutation, byStrykerId),
+  );
   for (const r of report.recommendations)
     console.log(
       `[c4]   ${r.rec_id} -> ${r.route_to} ${r.gap_type} (+${r.predicted_impact}): ${r.action}`,

@@ -97,3 +97,36 @@ export function buildSurvivors(
       })),
   );
 }
+
+/**
+ * For each mutant that no manifest test runs: the requirement of the nearest mutant in the same file that tests run.
+ * Distance is in lines. When the nearest mutant links to more than one requirement, the one with the most tests wins.
+ */
+export function nearestRequirements(
+  report: MutationReport,
+  byStrykerId: Map<string, ManifestTest>,
+): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const f of Object.values(report.files)) {
+    const linked = f.mutants.flatMap((m) => {
+      const tests = [...(m.coveredBy ?? []), ...(m.killedBy ?? [])]
+        .map((id) => byStrykerId.get(id))
+        .filter((t): t is ManifestTest => !!t);
+      if (tests.length === 0) return [];
+      const count = new Map<string, number>();
+      for (const t of tests) count.set(t.requirement_id, (count.get(t.requirement_id) ?? 0) + 1);
+      const [req] = [...count].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]!;
+      return [{ line: m.location.start.line, req }];
+    });
+    if (linked.length === 0) continue;
+    for (const m of f.mutants) {
+      if (traceMutant(m, byStrykerId).signal !== 'none') continue;
+      const line = m.location.start.line;
+      const best = linked.reduce((a, b) =>
+        Math.abs(b.line - line) < Math.abs(a.line - line) ? b : a,
+      );
+      out.set(m.id, best.req);
+    }
+  }
+  return out;
+}
