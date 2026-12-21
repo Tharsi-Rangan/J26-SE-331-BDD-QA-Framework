@@ -90,6 +90,21 @@ function mockedCall(s: Survivor, code: string, mocks?: MockDecisions) {
   );
 }
 
+/** An assertion that only checks that a value exists, not what the value is. */
+const EXISTENCE_CHECK = /\.(toBeDefined\(\)|not\.toBeUndefined\(\)|not\.toBeNull\(\))/;
+/** Mutated code that is an `if` or `case` condition. */
+const CONDITION_LINE = /^(\}\s*)?(else\s+)?if\s*\(|^case\s/;
+
+/** The `expect(...)` lines of all tests that run the mutant. */
+function coveringAssertions(s: Survivor, ctx: GapContext): string[] {
+  const byId = new Map(ctx.tests.map((t) => [t.test_id, t]));
+  return s.trace.test_ids.flatMap((id) => {
+    const t = byId.get(id);
+    const src = t && ctx.testSource(t.file);
+    return t && src ? assertionLines(src, t) : [];
+  });
+}
+
 const change = (s: Survivor) =>
   s.replacement !== undefined ? `${s.mutator} changes it to \`${s.replacement}\`` : s.mutator;
 
@@ -117,6 +132,17 @@ export function classifyGap(s: Survivor, ctx: GapContext): Gap | null {
       explanation: `The tests mock \`${mock.dependency.symbol}\` from ${mock.dependency.import_specifier} (${mock.decision_id}). No assertion on the mock fails when ${change(s)}.`,
     };
 
+  const candidates = coveringAssertions(s, ctx);
+  const existence = /\bthrow\b/.test(code)
+    ? undefined
+    : candidates.find((l) => EXISTENCE_CHECK.test(l));
+  if (existence)
+    return {
+      type: 'weak_assertion',
+      evidence: existence,
+      explanation: `The tests ${s.trace.test_ids.join(', ')} run ${where}, but they only check that a value exists. So the tests do not see when ${change(s)}.`,
+    };
+
   if (s.mutator === 'EqualityOperator')
     return {
       type: 'missing_boundary',
@@ -131,12 +157,13 @@ export function classifyGap(s: Survivor, ctx: GapContext): Gap | null {
       explanation: `No test checks the result of this branch at ${where}, so the tests do not see when ${change(s)}.`,
     };
 
-  const byId = new Map(ctx.tests.map((t) => [t.test_id, t]));
-  const candidates = s.trace.test_ids.flatMap((id) => {
-    const t = byId.get(id);
-    const src = t && ctx.testSource(t.file);
-    return t && src ? assertionLines(src, t) : [];
-  });
+  if (CONDITION_LINE.test(code))
+    return {
+      type: 'untested_branch',
+      evidence: code,
+      explanation: `This change can only change which side of the condition at ${where} runs. No test checks the other side, so the tests do not see when ${change(s)}.`,
+    };
+
   const assertion = pickAssertion(code, candidates);
   const typeOnly =
     assertion !== undefined &&

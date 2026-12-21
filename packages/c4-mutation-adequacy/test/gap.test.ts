@@ -48,7 +48,7 @@ const TEST_SOURCE = [
   "describe('[REQ-A-001] F', () => {",
   "  test('[SCN-A-001-01][TST-A-001-01-01] f works :: 3', () => {",
   '    expect(() => f(11)).toThrow(Error);',
-  '    expect(f(3)).toBeDefined();',
+  '    expect(f(3)).toBe(6);',
   '  });',
   '});',
 ].join('\n');
@@ -166,13 +166,39 @@ describe('c4 gap classifier rules', () => {
   });
 
   test('weak_assertion: a return mutant gets a value check as evidence', () => {
-    const src = TEST_SOURCE.replace('toBeDefined()', 'toBe(6)');
-    const gap = classifyGap(survivor(7, 'ArithmeticOperator', 'x / 2'), {
-      ...ctx,
-      testSource: () => src,
-    });
+    const gap = classifyGap(survivor(7, 'ArithmeticOperator', 'x / 2'), ctx);
     expect(gap?.evidence).toBe('expect(f(3)).toBe(6);');
     expect(gap?.explanation).toContain('run this code, but no assertion fails');
+  });
+
+  test('weak_assertion: the tests only check that a value exists', () => {
+    const existenceCtx = {
+      ...ctx,
+      testSource: () => TEST_SOURCE.replace('toBe(6)', 'toBeDefined()'),
+    };
+    for (const [line, m] of [
+      [3, 'EqualityOperator'],
+      [3, 'ConditionalExpression'],
+      [7, 'ArithmeticOperator'],
+    ] as const) {
+      const gap = classifyGap(survivor(line, m, 'x'), existenceCtx);
+      expect(gap?.type).toBe('weak_assertion');
+      expect(gap?.evidence).toBe('expect(f(3)).toBeDefined();');
+    }
+    // A throw line keeps the more exact toThrow rule.
+    expect(classifyGap(survivor(4, 'StringLiteral', '""'), existenceCtx)?.explanation).toContain(
+      'check the error type but not the error message',
+    );
+  });
+
+  test('untested_branch: a literal change in an if or case condition', () => {
+    const src = [...SOURCE.split('\n'), "  if (x === 'a') {", "    case 'b':"].join('\n');
+    const condCtx = { ...ctx, report: { files: { [FILE]: { source: src, mutants: [] } } } };
+    for (const line of [3, 9, 10]) {
+      const gap = classifyGap(survivor(line, 'StringLiteral', '""'), condCtx);
+      expect(gap?.type).toBe('untested_branch');
+      expect(gap?.explanation).toContain('which side of the condition');
+    }
   });
 
   test('weak_assertion falls back to the mutated code when the test file is missing', () => {
