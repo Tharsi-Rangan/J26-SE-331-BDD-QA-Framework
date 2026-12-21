@@ -144,6 +144,7 @@ Details: `docs/c4-12-results.md`.
 | `c4 compare`: outcome of each recommendation after a re-run | Parameter-loop recommendation: 10 of 11 mutants fixed, score +0.0803 | `docs/pp2-loop-compare.md` |
 | Every survivor gets a route: no requirement link goes to C1 with the nearest requirement | Express-5: 31 survivors with no route before, 0 after | `docs/c4-15-routes.md` |
 | `c4 compare` checks the mutant set, regressions and a Wilcoxon test; `scripts/loop-stats.ts` pools runs | Express-5: same 138 mutants, 0 regressions | `docs/c4-18-loop-stats.md` |
+| Baselines: raw score and ACH-style, against the ground truth (C4-19) | Express-5 route correct: C4 0.842, ACH-style 0.298, raw score 0 | `docs/c4-19-baselines.md` |
 | C4 writes progress lines to `events.ndjson` for the TUI Run tab (SH-25) | The Run tab shows C4 from start to done | `src/events.ts` |
 | `c4/sources/` copy of mutated files | The TUI Mutation tab shows the code change when the subject is outside the run folder | `src/sources.ts` |
 
