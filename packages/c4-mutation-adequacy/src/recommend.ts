@@ -88,20 +88,23 @@ function actionFor(g: Group): string {
  * Group the survivors with a gap by gap type and target, then rank the groups.
  * `predicted_impact` is the gain in `mutation_score_filtered` when the tests kill every mutant of the group.
  * When a survivor has no requirement and the subject has exactly one, C4 targets that requirement.
+ * Otherwise C4 targets the `nearest` requirement (or the first one) and routes the survivor to C1.
  */
 export function buildRecommendations(
   survivors: Survivor[],
   summary: Summary,
   subjectRequirementIds: string[],
+  nearest: Map<string, string> = new Map(),
 ): Recommendation[] {
   const groups = new Map<string, Group>();
   for (const s of survivors) {
     if (!s.gap) continue;
-    const req =
-      s.trace.requirement_ids[0] ??
-      (subjectRequirementIds.length === 1 ? subjectRequirementIds[0] : undefined);
+    const only = subjectRequirementIds.length === 1 ? subjectRequirementIds[0] : undefined;
+    const traced = s.trace.requirement_ids[0] ?? only;
+    // No requirement link: C1 must confirm the nearest requirement or mark the code out of scope.
+    const req = traced ?? nearest.get(s.mutant_id) ?? subjectRequirementIds[0];
     if (!req) continue;
-    const route_to = routeFor(s, s.gap.type);
+    const route_to = traced ? routeFor(s, s.gap.type) : 'C1';
     const target: Recommendation['target'] = {
       requirement_id: req,
       ...(s.trace.scenario_ids[0] !== undefined && { scenario_id: s.trace.scenario_ids[0] }),

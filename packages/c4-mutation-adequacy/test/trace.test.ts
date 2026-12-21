@@ -1,7 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, test } from 'vitest';
-import { buildSurvivors, testsByStrykerId, traceMutant, unmatchedTestNames } from '../src/trace.js';
+import {
+  buildSurvivors,
+  nearestRequirements,
+  testsByStrykerId,
+  traceMutant,
+  unmatchedTestNames,
+} from '../src/trace.js';
 import type { ManifestTest, MutationReport, StrykerMutant, TestManifest } from '../src/types.js';
 
 const golden = path.resolve(
@@ -120,5 +126,49 @@ describe('c4 unmatchedTestNames', () => {
       testFiles: { 'x.test.js': { tests: [{ id: '0', name: 'TST-A-001-01-01 extra' }] } },
     };
     expect(unmatchedTestNames(r, [...byId.values()])).toEqual(['TST-A-001-01-01 extra']);
+  });
+});
+
+describe('c4 nearestRequirements', () => {
+  const t = (id: string, req: string): ManifestTest => ({
+    test_id: id,
+    scenario_id: 'SCN-A-001-01',
+    requirement_id: req,
+    file: 'c3/runnable_tests/a.test.js',
+    jest_full_name: id,
+  });
+  const byId = new Map([
+    ['t1', t('TST-A-001-01-01', 'REQ-A-001')],
+    ['t2', t('TST-B-001-01-01', 'REQ-B-001')],
+    ['t3', t('TST-B-001-01-02', 'REQ-B-001')],
+  ]);
+  const m = (id: string, line: number, coveredBy: string[] = []): StrykerMutant => ({
+    id,
+    mutatorName: 'StringLiteral',
+    status: coveredBy.length ? 'Survived' : 'NoCoverage',
+    location: { start: { line, column: 1 }, end: { line, column: 5 } },
+    coveredBy,
+  });
+
+  test('gives each untested mutant the requirement of the nearest tested mutant', () => {
+    const rep: MutationReport = {
+      files: {
+        'src/m.js': {
+          mutants: [m('1', 10, ['t1']), m('2', 40, ['t1', 't2', 't3']), m('3', 12), m('4', 35)],
+        },
+      },
+    };
+    // Mutant 2 has 1 test of REQ-A and 2 tests of REQ-B, so REQ-B wins.
+    expect(nearestRequirements(rep, byId)).toEqual(
+      new Map([
+        ['3', 'REQ-A-001'],
+        ['4', 'REQ-B-001'],
+      ]),
+    );
+  });
+
+  test('gives nothing for a file with no tested mutant', () => {
+    const rep: MutationReport = { files: { 'src/m.js': { mutants: [m('1', 3)] } } };
+    expect(nearestRequirements(rep, byId).size).toBe(0);
   });
 });

@@ -1,7 +1,15 @@
 import React from 'react';
 import { afterEach, describe, expect, it } from 'vitest';
 import { render } from 'ink-testing-library';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { App, TABS, bar } from '../src/app.js';
@@ -209,6 +217,23 @@ describe('views', () => {
   });
 });
 
+describe('mutation tab source', () => {
+  it('reads c4/sources when the subject is not in the run folder', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tui-src-'));
+    cpSync(GOLDEN_RUN, dir, { recursive: true });
+    const rel = 'subject-src/src/registration.js';
+    mkdirSync(join(dir, 'c4/sources/subject-src/src'), { recursive: true });
+    cpSync(join(dir, rel), join(dir, 'c4/sources', rel));
+    rmSync(join(dir, 'subject-src'), { recursive: true, force: true });
+    const mutant = mutationView(loadRun(dir))
+      .items[0]!.detail()
+      .map((l) => l.map((g) => g.t).join(''))
+      .join('\n');
+    expect(mutant).toContain("throw new ValidationError('age out of range')");
+    rmSync(dir, { recursive: true, force: true });
+  });
+});
+
 describe('args', () => {
   it('reads --run and --demo, rejects unknown options', () => {
     expect(parseArgs(['--run', 'runs/RUN-1'])).toMatchObject({ runDir: 'runs/RUN-1', demo: false });
@@ -279,7 +304,7 @@ describe('App', () => {
     expect(lastFrame()).toContain('SCN-EX-001-02');
     stdin.write('6');
     await tick();
-    expect(lastFrame()).toContain('weak assertion → strengthen the test');
+    expect(lastFrame()).toContain('weak or missing test → generate the test');
   });
 
   it('Enter opens the "why" panel, ↓ scrolls it, Esc goes back to the list', async () => {
@@ -304,6 +329,8 @@ describe('App', () => {
     stdin.write('5');
     await tick();
     expect(lastFrame()).toContain('Surviving mutants (1)');
+    expect(lastFrame()).toContain('Recommendations 1');
+    expect(lastFrame()).toMatch(/#12 .*weak assertion\s+→ C3/);
     stdin.write(ENTER);
     await tick();
     expect(lastFrame()).toContain('Mutant #12: why no test caught it');
