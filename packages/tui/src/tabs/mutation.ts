@@ -20,6 +20,12 @@ export function mutationView(run: RunSummary): TabView {
   const m = run.mutation;
   if (!m.ok) return { head: waiting(m, 'C4'), items: [] };
   const d = m.data;
+  const routeOf = new Map(
+    d.recommendations.flatMap((r) => r.mutantIds.map((id) => [id, r.routeTo])),
+  );
+  const routes = ['C1', 'C2', 'C3']
+    .map((r) => `${r} ${d.recommendations.filter((x) => x.routeTo === r).length}`)
+    .join(' · ');
   const head: Line[] = [
     [
       s('Mutation score '),
@@ -29,6 +35,7 @@ export function mutationView(run: RunSummary): TabView {
         { dim: true },
       ),
     ],
+    [s(`Recommendations ${d.recommendations.length}`), s(`   sent to ${routes}`, { dim: true })],
     gap,
     dim('Per requirement'),
   ];
@@ -55,7 +62,8 @@ export function mutationView(run: RunSummary): TabView {
         s(pad(`#${x.id}`, 6), { color: 'yellow' }),
         s(pad(`${x.file.split('/').pop()}:${x.line ?? '?'}`, 22), { color: ACCENT }),
         s(pad(x.mutator, 18)),
-        s(x.gapType.replace(/_/g, ' '), { dim: true }),
+        s(pad(x.gapType.replace(/_/g, ' '), 18), { dim: true }),
+        s(routeOf.has(x.id) ? `→ ${routeOf.get(x.id)}` : '', { bold: true, color: ACCENT }),
       ],
       detail: () => {
         const out: Line[] = [heading(`Mutant #${x.id}: why no test caught it`), gap];

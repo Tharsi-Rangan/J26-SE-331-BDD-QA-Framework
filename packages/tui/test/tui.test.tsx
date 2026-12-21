@@ -304,7 +304,7 @@ describe('App', () => {
     expect(lastFrame()).toContain('SCN-EX-001-02');
     stdin.write('6');
     await tick();
-    expect(lastFrame()).toContain('weak assertion → strengthen the test');
+    expect(lastFrame()).toContain('weak or missing test → generate the test');
   });
 
   it('Enter opens the "why" panel, ↓ scrolls it, Esc goes back to the list', async () => {
@@ -329,6 +329,8 @@ describe('App', () => {
     stdin.write('5');
     await tick();
     expect(lastFrame()).toContain('Surviving mutants (1)');
+    expect(lastFrame()).toContain('Recommendations 1');
+    expect(lastFrame()).toMatch(/#12 .*weak assertion\s+→ C3/);
     stdin.write(ENTER);
     await tick();
     expect(lastFrame()).toContain('Mutant #12: why no test caught it');
