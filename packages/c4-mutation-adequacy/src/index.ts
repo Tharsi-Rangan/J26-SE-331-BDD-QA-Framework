@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { RunOptions } from './args.js';
 import { compareReports, comparisonMarkdown, readReport, writeComparison } from './compare.js';
 import { embedderFromEnv } from './embedding.js';
+import { emit } from './events.js';
 import { findEquivalentMutants } from './equivalent.js';
 import { classifyGaps } from './gap.js';
 import { writeHtml } from './html.js';
@@ -23,6 +24,7 @@ import {
 
 export type { RunOptions } from './args.js';
 export { compareReports, comparisonMarkdown, mutantKey } from './compare.js';
+export { emit, EVENTS_FILE } from './events.js';
 export { findEquivalentMutants } from './equivalent.js';
 export { classifyGap, classifyGaps } from './gap.js';
 export { renderHtml, writeHtml } from './html.js';
@@ -65,13 +67,38 @@ export function compare(options: RunOptions): void {
  */
 export async function run(options: RunOptions): Promise<AdequacyReport> {
   if (!options.in) throw new Error('Missing --in <run folder>');
-  const inputs = loadInputs(options.in, options.subjectRoot);
+  emit(options.out, 'start', 'loading the C3 tests and the subject');
+  try {
+    const report = await runStages(options, options.in);
+    const s = report.summary;
+    emit(
+      options.out,
+      'done',
+      `mutation score ${Math.round(s.mutation_score * 1000) / 10}%: ${count(report.survivors.length, 'survivor')}, ${count(report.recommendations.length, 'recommendation')}`,
+      100,
+    );
+    return report;
+  } catch (err) {
+    emit(options.out, 'error', err instanceof Error ? err.message.split('\n')[0]! : String(err));
+    throw err;
+  }
+}
+
+const count = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+async function runStages(options: RunOptions, inDir: string): Promise<AdequacyReport> {
+  const ev = (msg: string, pct: number) => emit(options.out, 'progress', msg, pct);
+  const inputs = loadInputs(inDir, options.subjectRoot);
   const embedding = options.traceSignal === 'coverage_only' ? undefined : embedderFromEnv();
-  const texts = embedding ? traceTexts(loadScenarioMetadata(options.in)) : undefined;
+  const texts = embedding ? traceTexts(loadScenarioMetadata(inDir)) : undefined;
   console.log(
     `[c4] ${inputs.manifest.tests.length} tests for ${inputs.subject.subject_id}; mutating ${inputs.mutate.join(', ')}`,
   );
 
+  ev(
+    `${inputs.manifest.tests.length} tests for ${inputs.subject.subject_id}: preflight with Jest`,
+    10,
+  );
   const work = prepareWorkDir(inputs);
   const preflight = runPreflight(inputs, work, options.out);
   if (preflight.status === 'fail')
@@ -80,6 +107,7 @@ export async function run(options: RunOptions): Promise<AdequacyReport> {
         preflightProblems(preflight).join('\n  '),
     );
 
+  ev(`preflight passed; StrykerJS is mutating ${inputs.mutate.join(', ')}`, 20);
   const { report: mutation, strykerVersion } = runStryker(inputs, console.log, work);
   const rawFile = path.join(options.out, 'c4', 'raw', 'mutation.json');
   fs.mkdirSync(path.dirname(rawFile), { recursive: true });
@@ -91,6 +119,11 @@ export async function run(options: RunOptions): Promise<AdequacyReport> {
   );
 
   const tests = inputs.manifest.tests;
+  const all = Object.values(mutation.files).flatMap((f) => f.mutants);
+  ev(
+    `StrykerJS done: ${all.length} mutants, ${all.filter((m) => m.status === 'Killed').length} killed`,
+    70,
+  );
   for (const name of unmatchedTestNames(mutation, tests))
     console.warn(`[c4] warning: no manifest test has jest_full_name "${name}"`);
 
@@ -125,6 +158,10 @@ export async function run(options: RunOptions): Promise<AdequacyReport> {
     },
     mockDecisions: loadMockDecisions(inputs.inDir),
   });
+  ev(
+    `traced ${count(survivors.length, 'survivor')} to tests, scenarios and requirements; gaps classified`,
+    90,
+  );
   printScores(scores);
   printSurvivors(survivors);
 
