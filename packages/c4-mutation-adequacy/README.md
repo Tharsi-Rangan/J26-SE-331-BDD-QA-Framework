@@ -6,12 +6,18 @@
 
 ```
 pnpm c4 run --in runs/<RUN-ID> --subject-root <path> --out runs/<RUN-ID> [--trace-signal <mode>]
+pnpm c4 preflight --in runs/<RUN-ID> --subject-root <path> --out runs/<RUN-ID>
+pnpm c4 compare --before runs/<RUN-A> --after runs/<RUN-B> --out runs/<RUN-B>
 ```
+
+`c4 run` writes `c4/adequacy_report.json`, `c4/adequacy_report.html`, `c4/equivalent_mutants.json`, `c4/raw/mutation.json`
+and `c4/sources/` (a copy of each mutated file, for the TUI).
+`c4 compare` writes `c4/loop_comparison.json` and `c4/loop_comparison.md`.
 
 `--trace-signal` is `coverage_only` (default), `embedding_assisted` or `full`.
 The 2 embedding modes need `LLM_BASE_URL` and `EMBEDDING_MODEL` (see `.env.example`) and `c2/scenario_metadata.json`.
 
-During PP1, use a golden fixture folder as `--in`, for example
+To try C4 without a full run, use a golden fixture folder as `--in`, for example
 `packages/contracts/fixtures/golden/example-registration`.
 
 ## Develop
@@ -62,6 +68,40 @@ pnpm c4 run --in fixtures/pilot-express-5 --subject-root /tmp/c4-subjects/expres
 
 The run gives 138 mutants, 79 killed, 29 survived, 29 no coverage, score 0.5766.
 
+## Demo 2: Express-5 preflight, before and after
+
+Run from the repo root. You need the Express clone from the "Express-5 pilot" section.
+
+1. Preflight. It must show `16/16 tests pass`.
+
+   ```sh
+   pnpm c4 preflight --in packages/c4-mutation-adequacy/fixtures/pilot-express-5 \
+     --subject-root /tmp/c4-subjects/express --out runs/c4-preflight-express-5
+   ```
+
+2. Before run. Score 0.5766. REC-002 is the parameter loop and routes to C3 (+0.0803).
+
+   ```sh
+   pnpm c4 run --in packages/c4-mutation-adequacy/fixtures/pilot-express-5 \
+     --subject-root /tmp/c4-subjects/express --out runs/c4-demo-express-5-before
+   open runs/c4-demo-express-5-before/c4/adequacy_report.html
+   ```
+
+3. After run, with REC-002 applied (fixture `pilot-express-5-rec-001`). Score 0.6569 (+0.0803).
+
+   ```sh
+   pnpm c4 run --in packages/c4-mutation-adequacy/fixtures/pilot-express-5-rec-001 \
+     --subject-root /tmp/c4-subjects/express --out runs/c4-demo-express-5-after
+   open runs/c4-demo-express-5-after/c4/adequacy_report.html
+   ```
+
+4. Compare. REC-002 fixed 10 of its 11 mutants, with no new survivors.
+
+   ```sh
+   pnpm c4 compare --before runs/c4-demo-express-5-before \
+     --after runs/c4-demo-express-5-after --out runs/c4-demo-express-5-after
+   ```
+
 ## Ground truth (C4-08)
 
 | Step | File |
@@ -90,11 +130,36 @@ npx tsx scripts/trace-accuracy.ts <out>/c4/adequacy_report.json docs/annotation/
 | requirement | 0.845 |
 | scenario | 0.759 |
 | tests | 0.983 |
-| gap type | 0.759 |
+| gap type | 0.759 (0.931 with the PP2 rules) |
 
 `fixtures/pilot-express-5-rec-001` is the pilot with REC-001 applied: 1 new scenario and 1 new test.
 The mutation score goes from 0.5766 to 0.6569 (+0.0803). REC-001 predicted +0.0365.
 Details: `docs/c4-12-results.md`.
+
+## PP2 work
+
+| Change | Result | Details |
+|---|---|---|
+| Gap rules for existence-only checks and condition literals | Gap-type accuracy on Express-5: 0.759 to 0.931 | `docs/pp2-gap-rules.md` |
+| `c4 compare`: outcome of each recommendation after a re-run | Parameter-loop recommendation: 10 of 11 mutants fixed, score +0.0803 | `docs/pp2-loop-compare.md` |
+| Every survivor gets a route: no requirement link goes to C1 with the nearest requirement | Express-5: 31 survivors with no route before, 0 after | `docs/c4-15-routes.md` |
+| `c4/sources/` copy of mutated files | The TUI Mutation tab shows the code change when the subject is outside the run folder | `src/sources.ts` |
+
+## Call C4 from the orchestrator
+
+C4 is the last stage. It needs `subject-manifest.json`, `c3/test_manifest.json` and `c3/runnable_tests/` in the run folder.
+`c2/scenario_metadata.json` and `c3/mock_decisions.json` are optional.
+
+```ts
+import { preflight, run } from '@j26/c4-mutation-adequacy';
+const options = { command: 'run', in: runDir, out: runDir, subjectRoot, traceSignal: 'coverage_only' } as const;
+if (!preflight(options)) throw new Error('C3 tests fail before mutation');
+const report = await run(options);
+```
+
+Without `subjectRoot`, C4 uses `<runDir>/<source.repo_path>` from the subject manifest.
+`run` throws an Error when an input is not valid or StrykerJS fails. The CLI gives exit code 1 for the same cases.
+For the feedback loop, run C4 again after C1, C2 or C3 apply a recommendation. Then run `c4 compare`.
 
 ## HTML view (C4-11)
 
@@ -110,6 +175,23 @@ C4 checks only `Survived` and `NoCoverage` mutants. A flagged mutant gets `equiv
 |---|---|
 | E1-same-code | The mutated code has the same tokens as the original. Whitespace, comments and quote style do not count. |
 | E2-log-only | The change is only inside the arguments of `console.<method>(...)` or `debug(...)`, and those arguments have no assignment, `++`, `--` or call. |
+
+## Preflight of the C3 tests
+
+Before StrykerJS, C4 runs the C3 tests once with Jest on the original code (`src/preflight.ts`).
+C4 writes the result to `c4/preflight.json`.
+
+To run only the preflight, with no StrykerJS:
+
+```
+pnpm c4 preflight --in runs/<RUN-ID> --subject-root <path> --out runs/<RUN-ID>
+```
+
+The exit code is 0 when the preflight passes and 1 when it fails.
+
+- The preflight fails when a test file does not load (for example a syntax error), when a test fails, or when Jest runs no tests.
+- When the preflight fails, C4 stops with exit code 1 and does not run StrykerJS. The error lists each file or test and its Jest message.
+- A manifest test that Jest did not run gets a warning and goes in `not_run`.
 
 ## How the StrykerJS run works
 

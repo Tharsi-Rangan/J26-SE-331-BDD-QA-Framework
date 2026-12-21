@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { RunOptions } from './args.js';
+import { compareReports, comparisonMarkdown, readReport, writeComparison } from './compare.js';
 import { embedderFromEnv } from './embedding.js';
 import { findEquivalentMutants } from './equivalent.js';
 import { classifyGaps } from './gap.js';
@@ -9,10 +10,19 @@ import { loadInputs, loadMockDecisions, loadScenarioMetadata } from './loader.js
 import { buildReport, writeReport, type AdequacyReport } from './report.js';
 import { aggregateScores, type Scores } from './scores.js';
 import { applyTraceSignal, traceTexts } from './signal.js';
-import { runStryker } from './stryker.js';
-import { buildSurvivors, testsByStrykerId, unmatchedTestNames, type Survivor } from './trace.js';
+import { preflightProblems, runPreflight } from './preflight.js';
+import { writeSources } from './sources.js';
+import { prepareWorkDir, runStryker } from './stryker.js';
+import {
+  buildSurvivors,
+  nearestRequirements,
+  testsByStrykerId,
+  unmatchedTestNames,
+  type Survivor,
+} from './trace.js';
 
 export type { RunOptions } from './args.js';
+export { compareReports, comparisonMarkdown, mutantKey } from './compare.js';
 export { findEquivalentMutants } from './equivalent.js';
 export { classifyGap, classifyGaps } from './gap.js';
 export { renderHtml, writeHtml } from './html.js';
@@ -21,12 +31,36 @@ export { loadInputs, loadMockDecisions, loadScenarioMetadata } from './loader.js
 export { buildReport, writeReport } from './report.js';
 export { aggregateScores } from './scores.js';
 export { applyTraceSignal, traceTexts } from './signal.js';
+export { preflightProblems, runPreflight, summarizePreflight } from './preflight.js';
+export { writeSources } from './sources.js';
 export { runStryker } from './stryker.js';
-export { buildSurvivors, testsByStrykerId, traceMutant } from './trace.js';
+export { buildSurvivors, nearestRequirements, testsByStrykerId, traceMutant } from './trace.js';
+
+/**
+ * `c4 preflight`: load the inputs and run the C3 tests once with Jest on the original code.
+ * Returns true when the preflight passes.
+ */
+export function preflight(options: RunOptions): boolean {
+  if (!options.in) throw new Error('Missing --in <run folder>');
+  const inputs = loadInputs(options.in, options.subjectRoot);
+  console.log(`[c4] ${inputs.manifest.tests.length} tests for ${inputs.subject.subject_id}`);
+  const work = prepareWorkDir(inputs);
+  const result = runPreflight(inputs, work, options.out);
+  for (const line of preflightProblems(result)) console.error(`[c4]   ${line}`);
+  fs.rmSync(work, { recursive: true, force: true });
+  return result.status === 'pass';
+}
+
+/** `c4 compare`: show which recommendations of the before run the after run fixed. */
+export function compare(options: RunOptions): void {
+  const c = compareReports(readReport(options.before!), readReport(options.after!));
+  console.log(comparisonMarkdown(c));
+  for (const f of writeComparison(c, options.out)) console.log(`[c4] wrote ${f}`);
+}
 
 /**
  * Requirement-Traceable Mutation Adequacy Attribution.
- * Done so far: loader (C4-03), StrykerJS run (C4-02), scores (C4-04), equivalent filter (C4-05)
+ * Done so far: loader (C4-03), preflight of the C3 tests, StrykerJS run (C4-02), scores (C4-04), equivalent filter (C4-05)
  * traces (C4-06), trace-signal modes (C4-07), gap classifier (C4-09), recommendations (C4-10) and HTML view (C4-11).
  */
 export async function run(options: RunOptions): Promise<AdequacyReport> {
@@ -38,11 +72,23 @@ export async function run(options: RunOptions): Promise<AdequacyReport> {
     `[c4] ${inputs.manifest.tests.length} tests for ${inputs.subject.subject_id}; mutating ${inputs.mutate.join(', ')}`,
   );
 
-  const { report: mutation, strykerVersion } = runStryker(inputs);
+  const work = prepareWorkDir(inputs);
+  const preflight = runPreflight(inputs, work, options.out);
+  if (preflight.status === 'fail')
+    throw new Error(
+      `Preflight failed, so C4 did not run StrykerJS. Work folder kept at ${work}\n  ` +
+        preflightProblems(preflight).join('\n  '),
+    );
+
+  const { report: mutation, strykerVersion } = runStryker(inputs, console.log, work);
   const rawFile = path.join(options.out, 'c4', 'raw', 'mutation.json');
   fs.mkdirSync(path.dirname(rawFile), { recursive: true });
   fs.writeFileSync(rawFile, JSON.stringify(mutation, null, 2));
   console.log(`[c4] wrote ${rawFile}`);
+  const sources = writeSources(mutation, options.out);
+  console.log(
+    `[c4] wrote ${sources.length} source copies to ${path.join(options.out, 'c4', 'sources')}`,
+  );
 
   const tests = inputs.manifest.tests;
   for (const name of unmatchedTestNames(mutation, tests))
@@ -57,11 +103,8 @@ export async function run(options: RunOptions): Promise<AdequacyReport> {
 
   const equivalentIds = new Set(equivalent.map((e) => e.mutant_id));
   const scores = aggregateScores(mutation, tests, inputs.subject.requirement_ids, equivalentIds);
-  const coverageSurvivors = buildSurvivors(
-    mutation,
-    testsByStrykerId(mutation, tests),
-    equivalentIds,
-  );
+  const byStrykerId = testsByStrykerId(mutation, tests);
+  const coverageSurvivors = buildSurvivors(mutation, byStrykerId, equivalentIds);
   const tracedSurvivors =
     embedding && texts
       ? await applyTraceSignal(
@@ -85,10 +128,18 @@ export async function run(options: RunOptions): Promise<AdequacyReport> {
   printScores(scores);
   printSurvivors(survivors);
 
-  const report = buildReport(inputs, strykerVersion, scores, survivors, new Date(), {
-    mode: options.traceSignal,
-    embeddingModel: embedding?.model,
-  });
+  const report = buildReport(
+    inputs,
+    strykerVersion,
+    scores,
+    survivors,
+    new Date(),
+    {
+      mode: options.traceSignal,
+      embeddingModel: embedding?.model,
+    },
+    nearestRequirements(mutation, byStrykerId),
+  );
   for (const r of report.recommendations)
     console.log(
       `[c4]   ${r.rec_id} -> ${r.route_to} ${r.gap_type} (+${r.predicted_impact}): ${r.action}`,

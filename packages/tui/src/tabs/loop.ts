@@ -16,10 +16,11 @@ import {
   type TabView,
 } from '../ui.js';
 
+// Route text from C4 (Shajana). It must match routeFor() in c4-mutation-adequacy/src/recommend.ts.
 export const ROUTE_MEANING: Record<string, string> = {
-  C1: 'unclear requirement → ask the product owner',
-  C2: 'missing scenario → add one (e.g. at a boundary)',
-  C3: 'weak assertion → strengthen the test',
+  C1: 'no requirement covers the code → add it to a requirement or mark it out of scope',
+  C2: 'missing scenario → add one for the untested branch, boundary or code',
+  C3: 'weak or missing test → generate the test or make its check stronger',
 };
 
 export function loopView(run: RunSummary, events: RunEvent[]): TabView {

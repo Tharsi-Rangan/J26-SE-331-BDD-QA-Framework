@@ -122,14 +122,31 @@ describe('c4 buildRecommendations', () => {
     expect(recs.map((r) => r.gap_type)).toEqual(['missing_test', 'weak_assertion']);
   });
 
-  test('an untraced survivor targets the only subject requirement, or is skipped', () => {
+  test('an untraced survivor targets the only subject requirement and goes to C2', () => {
     const s = surv('2', 'missing_test', none);
     expect(buildRecommendations([s], summary, ['REQ-A-001'])[0]).toMatchObject({
       route_to: 'C2',
       target: { requirement_id: 'REQ-A-001' },
       action: 'Add a scenario to REQ-A-001 that runs src/m.js:3 and checks its result.',
     });
-    expect(buildRecommendations([s], summary, ['REQ-A-001', 'REQ-B-001'])).toEqual([]);
+  });
+
+  test('with more requirements, an untraced survivor goes to C1 with the nearest requirement', () => {
+    const s = surv('2', 'missing_test', none);
+    const reqs = ['REQ-A-001', 'REQ-B-001'];
+    expect(
+      buildRecommendations([s], summary, reqs, new Map([['2', 'REQ-B-001']]))[0],
+    ).toMatchObject({
+      route_to: 'C1',
+      target: { requirement_id: 'REQ-B-001' },
+      action:
+        'No requirement clearly covers src/m.js:3. Add this behaviour to REQ-B-001 or mark the code as out of scope.',
+    });
+    // No nearest requirement: the first subject requirement, still for C1 to decide.
+    expect(buildRecommendations([s], summary, reqs)[0]).toMatchObject({
+      route_to: 'C1',
+      target: { requirement_id: 'REQ-A-001' },
+    });
   });
 
   test('survivors without a gap give no recommendation', () => {

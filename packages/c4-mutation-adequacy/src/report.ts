@@ -44,6 +44,7 @@ export function buildReport(
   survivors: Survivor[],
   generatedAt = new Date(),
   signal: { mode: TraceSignalMode; embeddingModel?: string } = { mode: 'coverage_only' },
+  nearest: Map<string, string> = new Map(),
 ): AdequacyReport {
   const { other: _other, ...summary } = scores.summary;
   return {
@@ -74,6 +75,7 @@ export function buildReport(
       survivors,
       scores.summary,
       inputs.subject.requirement_ids,
+      nearest,
     ),
   };
 }
