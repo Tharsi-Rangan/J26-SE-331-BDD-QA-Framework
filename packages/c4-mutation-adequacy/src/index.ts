@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { RunOptions } from './args.js';
+import { compareReports, comparisonMarkdown, readReport, writeComparison } from './compare.js';
 import { embedderFromEnv } from './embedding.js';
 import { findEquivalentMutants } from './equivalent.js';
 import { classifyGaps } from './gap.js';
@@ -15,6 +16,7 @@ import { prepareWorkDir, runStryker } from './stryker.js';
 import { buildSurvivors, testsByStrykerId, unmatchedTestNames, type Survivor } from './trace.js';
 
 export type { RunOptions } from './args.js';
+export { compareReports, comparisonMarkdown, mutantKey } from './compare.js';
 export { findEquivalentMutants } from './equivalent.js';
 export { classifyGap, classifyGaps } from './gap.js';
 export { renderHtml, writeHtml } from './html.js';
@@ -41,6 +43,13 @@ export function preflight(options: RunOptions): boolean {
   for (const line of preflightProblems(result)) console.error(`[c4]   ${line}`);
   fs.rmSync(work, { recursive: true, force: true });
   return result.status === 'pass';
+}
+
+/** `c4 compare`: show which recommendations of the before run the after run fixed. */
+export function compare(options: RunOptions): void {
+  const c = compareReports(readReport(options.before!), readReport(options.after!));
+  console.log(comparisonMarkdown(c));
+  for (const f of writeComparison(c, options.out)) console.log(`[c4] wrote ${f}`);
 }
 
 /**
