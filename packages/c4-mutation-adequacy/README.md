@@ -62,6 +62,33 @@ pnpm c4 run --in fixtures/pilot-express-5 --subject-root /tmp/c4-subjects/expres
 
 The run gives 138 mutants, 79 killed, 29 survived, 29 no coverage, score 0.5766.
 
+## Demo 2: Express-5 preflight, before and after
+
+Run from the repo root. You need the Express clone from the "Express-5 pilot" section.
+
+1. Preflight. It must show `16/16 tests pass`.
+
+   ```sh
+   pnpm c4 preflight --in packages/c4-mutation-adequacy/fixtures/pilot-express-5 \
+     --subject-root /tmp/c4-subjects/express --out runs/c4-preflight-express-5
+   ```
+
+2. Before run. Score 0.5766, REC-001 routes to C2 (+0.0365).
+
+   ```sh
+   pnpm c4 run --in packages/c4-mutation-adequacy/fixtures/pilot-express-5 \
+     --subject-root /tmp/c4-subjects/express --out runs/c4-demo-express-5-before
+   open runs/c4-demo-express-5-before/c4/adequacy_report.html
+   ```
+
+3. After run, with REC-001 applied. Score 0.6569 (+0.0803).
+
+   ```sh
+   pnpm c4 run --in packages/c4-mutation-adequacy/fixtures/pilot-express-5-rec-001 \
+     --subject-root /tmp/c4-subjects/express --out runs/c4-demo-express-5-after
+   open runs/c4-demo-express-5-after/c4/adequacy_report.html
+   ```
+
 ## Ground truth (C4-08)
 
 | Step | File |
@@ -110,6 +137,23 @@ C4 checks only `Survived` and `NoCoverage` mutants. A flagged mutant gets `equiv
 |---|---|
 | E1-same-code | The mutated code has the same tokens as the original. Whitespace, comments and quote style do not count. |
 | E2-log-only | The change is only inside the arguments of `console.<method>(...)` or `debug(...)`, and those arguments have no assignment, `++`, `--` or call. |
+
+## Preflight of the C3 tests
+
+Before StrykerJS, C4 runs the C3 tests once with Jest on the original code (`src/preflight.ts`).
+C4 writes the result to `c4/preflight.json`.
+
+To run only the preflight, with no StrykerJS:
+
+```
+pnpm c4 preflight --in runs/<RUN-ID> --subject-root <path> --out runs/<RUN-ID>
+```
+
+The exit code is 0 when the preflight passes and 1 when it fails.
+
+- The preflight fails when a test file does not load (for example a syntax error), when a test fails, or when Jest runs no tests.
+- When the preflight fails, C4 stops with exit code 1 and does not run StrykerJS. The error lists each file or test and its Jest message.
+- A manifest test that Jest did not run gets a warning and goes in `not_run`.
 
 ## How the StrykerJS run works
 
