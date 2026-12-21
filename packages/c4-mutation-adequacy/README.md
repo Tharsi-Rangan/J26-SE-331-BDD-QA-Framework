@@ -79,7 +79,7 @@ Run from the repo root. You need the Express clone from the "Express-5 pilot" se
      --subject-root /tmp/c4-subjects/express --out runs/c4-preflight-express-5
    ```
 
-2. Before run. Score 0.5766, REC-001 routes to C3 (+0.0803).
+2. Before run. Score 0.5766. REC-002 is the parameter loop and routes to C3 (+0.0803).
 
    ```sh
    pnpm c4 run --in packages/c4-mutation-adequacy/fixtures/pilot-express-5 \
@@ -87,7 +87,7 @@ Run from the repo root. You need the Express clone from the "Express-5 pilot" se
    open runs/c4-demo-express-5-before/c4/adequacy_report.html
    ```
 
-3. After run, with REC-001 applied. Score 0.6569 (+0.0803).
+3. After run, with REC-002 applied (fixture `pilot-express-5-rec-001`). Score 0.6569 (+0.0803).
 
    ```sh
    pnpm c4 run --in packages/c4-mutation-adequacy/fixtures/pilot-express-5-rec-001 \
@@ -95,7 +95,7 @@ Run from the repo root. You need the Express clone from the "Express-5 pilot" se
    open runs/c4-demo-express-5-after/c4/adequacy_report.html
    ```
 
-4. Compare. REC-001 fixed 10 of its 11 mutants, with no new survivors.
+4. Compare. REC-002 fixed 10 of its 11 mutants, with no new survivors.
 
    ```sh
    pnpm c4 compare --before runs/c4-demo-express-5-before \
@@ -141,7 +141,8 @@ Details: `docs/c4-12-results.md`.
 | Change | Result | Details |
 |---|---|---|
 | Gap rules for existence-only checks and condition literals | Gap-type accuracy on Express-5: 0.759 to 0.931 | `docs/pp2-gap-rules.md` |
-| `c4 compare`: outcome of each recommendation after a re-run | REC-001: 10 of 11 mutants fixed, score +0.0803 | `docs/pp2-loop-compare.md` |
+| `c4 compare`: outcome of each recommendation after a re-run | Parameter-loop recommendation: 10 of 11 mutants fixed, score +0.0803 | `docs/pp2-loop-compare.md` |
+| Every survivor gets a route: no requirement link goes to C1 with the nearest requirement | Express-5: 31 survivors with no route before, 0 after | `docs/c4-15-routes.md` |
 | `c4/sources/` copy of mutated files | The TUI Mutation tab shows the code change when the subject is outside the run folder | `src/sources.ts` |
 
 ## Call C4 from the orchestrator

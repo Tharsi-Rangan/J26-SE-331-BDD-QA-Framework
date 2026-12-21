@@ -45,3 +45,5 @@ The two sets differ by one mutant each: 47 is only in REC-001, and 61 is only in
 
 The rules were made from the same 58 labels that measure them. So 0.931 is not a result on unseen data.
 The next step is a second BugsJS subject with new blind labels.
+
+Since C4-15, C1 recommendations rank first. The parameter-loop recommendation is now REC-002 (`docs/c4-15-routes.md`).
