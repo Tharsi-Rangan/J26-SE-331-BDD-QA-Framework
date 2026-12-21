@@ -63,7 +63,10 @@ export function mutationView(run: RunSummary): TabView {
           kv('Where', `${x.file}:${x.line ?? '?'}${x.column !== undefined ? `:${x.column}` : ''}`),
           kv('Mutator', x.mutator),
         );
-        const src = sourceLine(run.runDir, x.file, x.line);
+        // C4 writes c4/sources/<file> for a subject outside the run folder.
+        const src =
+          sourceLine(run.runDir, x.file, x.line) ??
+          sourceLine(run.runDir, `c4/sources/${x.file}`, x.line);
         if (src !== undefined) {
           const after = mutatedLine(src, x);
           out.push(gap, heading('The change (no test failed with it)'));

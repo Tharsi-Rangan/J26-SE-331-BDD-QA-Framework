@@ -1,7 +1,15 @@
 import React from 'react';
 import { afterEach, describe, expect, it } from 'vitest';
 import { render } from 'ink-testing-library';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { App, TABS, bar } from '../src/app.js';
@@ -206,6 +214,23 @@ describe('views', () => {
     expect(mutant).toContain("throw new ValidationError('age out of range')");
     expect(mutant).toContain('emptying the message is not detected');
     expect(mutant).toContain('Loop sends this to C3');
+  });
+});
+
+describe('mutation tab source', () => {
+  it('reads c4/sources when the subject is not in the run folder', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tui-src-'));
+    cpSync(GOLDEN_RUN, dir, { recursive: true });
+    const rel = 'subject-src/src/registration.js';
+    mkdirSync(join(dir, 'c4/sources/subject-src/src'), { recursive: true });
+    cpSync(join(dir, rel), join(dir, 'c4/sources', rel));
+    rmSync(join(dir, 'subject-src'), { recursive: true, force: true });
+    const mutant = mutationView(loadRun(dir))
+      .items[0]!.detail()
+      .map((l) => l.map((g) => g.t).join(''))
+      .join('\n');
+    expect(mutant).toContain("throw new ValidationError('age out of range')");
+    rmSync(dir, { recursive: true, force: true });
   });
 });
 
