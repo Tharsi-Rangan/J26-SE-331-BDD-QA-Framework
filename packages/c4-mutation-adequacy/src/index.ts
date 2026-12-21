@@ -10,6 +10,7 @@ import { buildReport, writeReport, type AdequacyReport } from './report.js';
 import { aggregateScores, type Scores } from './scores.js';
 import { applyTraceSignal, traceTexts } from './signal.js';
 import { preflightProblems, runPreflight } from './preflight.js';
+import { writeSources } from './sources.js';
 import { prepareWorkDir, runStryker } from './stryker.js';
 import { buildSurvivors, testsByStrykerId, unmatchedTestNames, type Survivor } from './trace.js';
 
@@ -23,6 +24,7 @@ export { buildReport, writeReport } from './report.js';
 export { aggregateScores } from './scores.js';
 export { applyTraceSignal, traceTexts } from './signal.js';
 export { preflightProblems, runPreflight, summarizePreflight } from './preflight.js';
+export { writeSources } from './sources.js';
 export { runStryker } from './stryker.js';
 export { buildSurvivors, testsByStrykerId, traceMutant } from './trace.js';
 
@@ -68,6 +70,10 @@ export async function run(options: RunOptions): Promise<AdequacyReport> {
   fs.mkdirSync(path.dirname(rawFile), { recursive: true });
   fs.writeFileSync(rawFile, JSON.stringify(mutation, null, 2));
   console.log(`[c4] wrote ${rawFile}`);
+  const sources = writeSources(mutation, options.out);
+  console.log(
+    `[c4] wrote ${sources.length} source copies to ${path.join(options.out, 'c4', 'sources')}`,
+  );
 
   const tests = inputs.manifest.tests;
   for (const name of unmatchedTestNames(mutation, tests))
