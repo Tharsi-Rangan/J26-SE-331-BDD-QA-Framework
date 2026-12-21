@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AdequacyReport } from './report.js';
+import { wilcoxonSignedRank, type WilcoxonResult } from './stats.js';
 import type { Survivor } from './trace.js';
+import type { MutationReport, StrykerMutant } from './types.js';
 
 export type RecOutcome = 'resolved' | 'partial' | 'open';
 
@@ -27,16 +29,47 @@ export interface LoopComparison {
   recommendations: RecResult[];
   /** Survivors of the after run that were not survivors before. */
   new_survivors: string[];
+  /** From `c4/raw/mutation.json` of both runs. Missing when a run has no raw file. */
+  mutants?: {
+    before: number;
+    after: number;
+    /** True when both runs have the same mutants, so the scores compare the same set. */
+    same_set: boolean;
+    only_before: number;
+    only_after: number;
+  };
+  /** Mutants killed in the before run that survive in the after run (after-run ids). */
+  regressions?: { mutant_ids: string[]; killed_before: number; rate: number };
+  /** Wilcoxon signed-rank test on the requirement scores, before against after. */
+  wilcoxon: WilcoxonResult;
+}
+
+const DETECTED = new Set(['Killed', 'Timeout']);
+const UNDETECTED = new Set(['Survived', 'NoCoverage']);
+
+/** Same mutant in 2 raw StrykerJS reports, with the same key as `mutantKey`. */
+const rawKey = (file: string, m: StrykerMutant) =>
+  `${file}:${m.location.start.line}:${m.location.start.column}-${m.location.end.line}:${m.location.end.column}:${m.mutatorName}:${m.replacement ?? ''}`;
+
+function rawMutants(report: MutationReport): Map<string, StrykerMutant> {
+  const out = new Map<string, StrykerMutant>();
+  for (const [file, f] of Object.entries(report.files))
+    for (const m of f.mutants) out.set(rawKey(file, m), m);
+  return out;
 }
 
 const round4 = (n: number) => Math.round(n * 10000) / 10000;
 
-/** Same mutant in 2 runs. StrykerJS ids depend on order, so they are not used. */
+/** Same mutant in 2 runs. StrykerJS ids depend on order, so they are not used. 2 mutants can share a start, so the end is part of the key. */
 export const mutantKey = (s: Survivor) =>
-  `${s.file}:${s.location.start.line}:${s.location.start.column}:${s.mutator}:${s.replacement ?? ''}`;
+  `${s.file}:${s.location.start.line}:${s.location.start.column}-${s.location.end.line}:${s.location.end.column}:${s.mutator}:${s.replacement ?? ''}`;
 
 /** Compare the C4 report before a recommendation is applied with the report after the re-run. */
-export function compareReports(before: AdequacyReport, after: AdequacyReport): LoopComparison {
+export function compareReports(
+  before: AdequacyReport,
+  after: AdequacyReport,
+  raw?: { before: MutationReport; after: MutationReport },
+): LoopComparison {
   if (before.subject_id !== after.subject_id)
     throw new Error(
       `The reports are for different subjects: ${before.subject_id} and ${after.subject_id}`,
@@ -78,6 +111,38 @@ export function compareReports(before: AdequacyReport, after: AdequacyReport): L
     };
   });
 
+  const paired = requirements.filter((r) => r.before !== undefined && r.after !== undefined);
+  const wilcoxon = wilcoxonSignedRank(
+    paired.map((r) => r.before!),
+    paired.map((r) => r.after!),
+  );
+
+  let mutants: LoopComparison['mutants'];
+  let regressions: LoopComparison['regressions'];
+  if (raw) {
+    const b = rawMutants(raw.before);
+    const a = rawMutants(raw.after);
+    const onlyBefore = [...b.keys()].filter((k) => !a.has(k)).length;
+    const onlyAfter = [...a.keys()].filter((k) => !b.has(k)).length;
+    mutants = {
+      before: b.size,
+      after: a.size,
+      same_set: onlyBefore === 0 && onlyAfter === 0,
+      only_before: onlyBefore,
+      only_after: onlyAfter,
+    };
+    const killedBefore = [...b].filter(([, m]) => DETECTED.has(m.status));
+    const revived = killedBefore
+      .map(([k]) => a.get(k))
+      .filter((m): m is StrykerMutant => !!m && UNDETECTED.has(m.status))
+      .map((m) => m.id);
+    regressions = {
+      mutant_ids: revived,
+      killed_before: killedBefore.length,
+      rate: killedBefore.length ? round4(revived.length / killedBefore.length) : 0,
+    };
+  }
+
   return {
     subject_id: after.subject_id,
     before_run_id: before.run_id,
@@ -94,6 +159,9 @@ export function compareReports(before: AdequacyReport, after: AdequacyReport): L
     new_survivors: after.survivors
       .filter((s) => !beforeKeys.has(mutantKey(s)))
       .map((s) => s.mutant_id),
+    ...(mutants && { mutants }),
+    ...(regressions && { regressions }),
+    wilcoxon,
   };
 }
 
@@ -126,6 +194,16 @@ export function comparisonMarkdown(c: LoopComparison): string {
     '',
     `New survivors: ${c.new_survivors.join(', ') || 'none'}.`,
     '',
+    '## Regressions and test',
+    '',
+    c.mutants
+      ? `Mutants: ${c.mutants.before} before, ${c.mutants.after} after. Same set: ${c.mutants.same_set ? 'yes' : `no (${c.mutants.only_before} only before, ${c.mutants.only_after} only after)`}.`
+      : 'Mutants: no `c4/raw/mutation.json` in a run, so the mutant set is not checked.',
+    c.regressions
+      ? `Regressions (killed before, not killed after): ${c.regressions.mutant_ids.length} of ${c.regressions.killed_before} (rate ${c.regressions.rate}).`
+      : 'Regressions: not checked (no raw file).',
+    `Wilcoxon signed-rank on ${c.wilcoxon.n} requirement scores: ${c.wilcoxon.nonzero} changed, W+ ${c.wilcoxon.w_plus}, W- ${c.wilcoxon.w_minus}, p = ${c.wilcoxon.p_value} (${c.wilcoxon.method}).`,
+    '',
   ];
   return lines.join('\n');
 }
@@ -139,6 +217,14 @@ export function writeComparison(c: LoopComparison, outDir: string): string[] {
   fs.writeFileSync(json, JSON.stringify(c, null, 2) + '\n');
   fs.writeFileSync(md, comparisonMarkdown(c));
   return [json, md];
+}
+
+/** `c4/raw/mutation.json` of a run, or undefined when it is missing. */
+export function readRaw(runDir: string): MutationReport | undefined {
+  const file = path.join(runDir, 'c4', 'raw', 'mutation.json');
+  return fs.existsSync(file)
+    ? (JSON.parse(fs.readFileSync(file, 'utf8')) as MutationReport)
+    : undefined;
 }
 
 export function readReport(runDir: string): AdequacyReport {

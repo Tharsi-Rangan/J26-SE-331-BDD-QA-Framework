@@ -6,6 +6,7 @@ import { parseRunArgs } from '../src/args.js';
 import { compareReports, comparisonMarkdown, writeComparison } from '../src/compare.js';
 import type { AdequacyReport } from '../src/report.js';
 import type { Survivor } from '../src/trace.js';
+import type { MutationReport } from '../src/types.js';
 
 const temps: string[] = [];
 afterEach(() => {
@@ -113,5 +114,62 @@ describe('c4 compare', () => {
     expect(() => parseRunArgs(['compare', '--before', 'a', '--out', 'b'])).toThrow(
       /--before <run folder> and --after/,
     );
+  });
+});
+
+describe('c4 compare with the raw StrykerJS reports', () => {
+  const mut = (id: string, line: number, status: string) => ({
+    id,
+    mutatorName: 'StringLiteral',
+    replacement: '""',
+    status,
+    location: { start: { line, column: 1 }, end: { line, column: 9 } },
+  });
+  const raw = (mutants: ReturnType<typeof mut>[]) =>
+    ({ files: { 'src/m.js': { mutants } } }) as unknown as MutationReport;
+
+  test('counts a mutant that was killed before and survives after as a regression', () => {
+    const c = compareReports(before, after, {
+      before: raw([mut('1', 1, 'Killed'), mut('2', 2, 'Timeout'), mut('3', 3, 'Survived')]),
+      after: raw([mut('10', 1, 'Killed'), mut('20', 2, 'Survived'), mut('30', 3, 'Killed')]),
+    });
+    expect(c.mutants).toEqual({
+      before: 3,
+      after: 3,
+      same_set: true,
+      only_before: 0,
+      only_after: 0,
+    });
+    expect(c.regressions).toEqual({ mutant_ids: ['20'], killed_before: 2, rate: 0.5 });
+    expect(comparisonMarkdown(c)).toContain(
+      'Regressions (killed before, not killed after): 1 of 2',
+    );
+  });
+
+  test('2 mutants with the same start but a different end stay apart', () => {
+    const long = {
+      ...mut('15', 7, 'Killed'),
+      location: { start: { line: 7, column: 1 }, end: { line: 7, column: 40 } },
+    };
+    const c = compareReports(before, after, {
+      before: raw([mut('18', 7, 'Survived'), long]),
+      after: raw([{ ...long }, mut('18', 7, 'Survived')]),
+    });
+    expect(c.mutants).toMatchObject({ before: 2, after: 2, same_set: true });
+    expect(c.regressions?.mutant_ids).toEqual([]);
+  });
+
+  test('reports when the 2 runs do not have the same mutants', () => {
+    const c = compareReports(before, after, {
+      before: raw([mut('1', 1, 'Killed')]),
+      after: raw([mut('1', 1, 'Killed'), mut('2', 9, 'Survived')]),
+    });
+    expect(c.mutants).toMatchObject({ same_set: false, only_before: 0, only_after: 1 });
+  });
+
+  test('without raw reports, regressions are not checked and Wilcoxon still runs', () => {
+    const c = compareReports(before, after);
+    expect(c.regressions).toBeUndefined();
+    expect(c.wilcoxon).toMatchObject({ n: 1, nonzero: 1, method: 'exact', p_value: 1 });
   });
 });
